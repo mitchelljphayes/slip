@@ -263,6 +263,13 @@ fn default_deploy_timeout() -> Duration {
     Duration::from_secs(600)
 }
 
+/// Default timeout for a one-shot pre-swap hook (5 minutes).
+pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn default_hook_timeout() -> Duration {
+    DEFAULT_HOOK_TIMEOUT
+}
+
 fn default_network_name() -> String {
     "slip".to_owned()
 }
@@ -766,6 +773,31 @@ impl Default for HealthConfig {
     }
 }
 
+/// Deploy lifecycle hooks under `[deploy.hooks]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DeployHooksConfig {
+    /// One-shot container command executed before starting the new container
+    /// (blue-green) or stopping the old container (recreate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_swap: Option<PreSwapHookConfig>,
+}
+
+/// Configuration for `[deploy.hooks.pre_swap]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PreSwapHookConfig {
+    /// Exec-form command argv to run in the one-shot container (non-empty).
+    pub command: Vec<String>,
+    /// Maximum runtime before the hook container is stopped and failed.
+    /// Defaults to `"5m"`; must be greater than zero.
+    #[serde(default = "default_hook_timeout", with = "duration_serde")]
+    pub timeout: Duration,
+    /// Secret remapping (`TARGET_ENV = "SECRET_KEY"`).
+    /// Referenced source secrets are excluded from the long-lived app container
+    /// and injected only into the one-shot hook container.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_from_secrets: BTreeMap<String, String>,
+}
+
 /// Deployment strategy settings.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DeployConfig {
@@ -778,6 +810,16 @@ pub struct DeployConfig {
     /// If `None`, the server-level default is used.
     #[serde(default, with = "duration_serde_option")]
     pub timeout: Option<Duration>,
+    /// Optional deploy lifecycle hooks (`[deploy.hooks]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<DeployHooksConfig>,
+}
+
+impl DeployConfig {
+    /// Return the configured `pre_swap` hook, if present.
+    pub fn pre_swap_hook(&self) -> Option<&PreSwapHookConfig> {
+        self.hooks.as_ref().and_then(|h| h.pre_swap.as_ref())
+    }
 }
 
 impl Default for DeployConfig {
@@ -786,6 +828,7 @@ impl Default for DeployConfig {
             strategy: default_deploy_strategy(),
             drain_timeout: default_drain_timeout(),
             timeout: None,
+            hooks: None,
         }
     }
 }
@@ -925,7 +968,48 @@ pub fn validate_deploy_strategy(deploy: &DeployConfig) -> Result<(), ConfigError
     Ok(())
 }
 
-// ─── TLS strategy validation ──────────────────────────────────────────────────
+/// Validate a `[deploy.hooks.pre_swap]` configuration.
+///
+/// Checks:
+/// - `command` is non-empty and its executable (`command[0]`) is non-blank.
+/// - `timeout` is greater than zero.
+/// - `env_from_secrets` target env keys and source secret keys are valid POSIX
+///   env identifiers, and source secret keys do not use the reserved `__` prefix.
+pub fn validate_pre_swap_hook(hook: &PreSwapHookConfig) -> Result<(), ConfigError> {
+    if hook.command.is_empty() {
+        return Err(ConfigError::Internal(
+            "deploy.hooks.pre_swap.command must not be empty".to_string(),
+        ));
+    }
+    if hook.command[0].trim().is_empty() {
+        return Err(ConfigError::Internal(
+            "deploy.hooks.pre_swap.command[0] must not be empty".to_string(),
+        ));
+    }
+    if hook.timeout.is_zero() {
+        return Err(ConfigError::Internal(
+            "deploy.hooks.pre_swap.timeout must be greater than 0".to_string(),
+        ));
+    }
+    for (target_env, secret_key) in &hook.env_from_secrets {
+        if let Err(reason) = crate::secrets::validate_secret_key(target_env) {
+            return Err(ConfigError::Internal(format!(
+                "deploy.hooks.pre_swap.env_from_secrets target env '{target_env}' is invalid: {reason}"
+            )));
+        }
+        if let Err(reason) = crate::secrets::validate_secret_key(secret_key) {
+            return Err(ConfigError::Internal(format!(
+                "deploy.hooks.pre_swap.env_from_secrets secret key '{secret_key}' (for '{target_env}') is invalid: {reason}"
+            )));
+        }
+        if secret_key.starts_with("__") {
+            return Err(ConfigError::Internal(format!(
+                "deploy.hooks.pre_swap.env_from_secrets secret key '{secret_key}' cannot reference reserved '__' keys"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Context for TLS strategy validation.
 pub struct ValidationCtx<'a> {
@@ -1305,8 +1389,11 @@ pub fn load_config_with_mode(
                 }
             }
 
-            // Validate deploy strategy
+            // Validate deploy strategy and hooks
             validate_deploy_strategy(&app_cfg.deploy)?;
+            if let Some(hook) = app_cfg.deploy.pre_swap_hook() {
+                validate_pre_swap_hook(hook)?;
+            }
 
             // Validate TLS strategies on routing and route entries.
             if let Some(routing_tls) = &app_cfg.routing.tls {
@@ -1451,6 +1538,63 @@ pub fn delete_app_config(config_dir: &Path, name: &str) -> Result<(), ConfigErro
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(ConfigError::DeleteFile { path, source: e }),
+    }
+}
+
+/// Deserialize an explicitly-present JSON field into `Some(Option<T>)`, so
+/// absent keys default to `None` (preserve existing) and explicit `null` maps
+/// to `Some(None)` (clear).
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Duration-string variant of [`deserialize_double_option`].
+fn deserialize_double_option_duration<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Duration>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    duration_serde_option::deserialize(deserializer).map(Some)
+}
+
+/// Partial patch for `[deploy]` on `PATCH /v1/apps/{name}`.
+///
+/// Omitted fields preserve the server's existing values instead of resetting
+/// them to defaults. For `timeout` and `hooks`, an explicit JSON `null` clears
+/// the field (`Some(None)`), while omitting the key leaves it untouched (`None`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeployUpdate {
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default, with = "duration_serde_option")]
+    pub drain_timeout: Option<Duration>,
+    #[serde(default, deserialize_with = "deserialize_double_option_duration")]
+    pub timeout: Option<Option<Duration>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub hooks: Option<Option<DeployHooksConfig>>,
+}
+
+impl DeployUpdate {
+    /// Merge present fields onto an existing [`DeployConfig`], leaving omitted
+    /// siblings intact.
+    pub fn apply_to(self, target: &mut DeployConfig) {
+        if let Some(strategy) = self.strategy {
+            target.strategy = strategy;
+        }
+        if let Some(drain_timeout) = self.drain_timeout {
+            target.drain_timeout = drain_timeout;
+        }
+        if let Some(timeout) = self.timeout {
+            target.timeout = timeout;
+        }
+        if let Some(hooks) = self.hooks {
+            target.hooks = hooks;
+        }
     }
 }
 
@@ -3343,5 +3487,109 @@ token = "tok"
             cfg.registries.registries["ghcr"].url, "ghcr.io",
             "uppercase host should be lowercased at load"
         );
+    }
+
+    #[test]
+    fn parse_pre_swap_hook_toml_and_json_round_trip() {
+        let toml = r#"
+[app]
+name = "myapp"
+image = "ghcr.io/org/myapp"
+
+[routing]
+domain = "myapp.example.com"
+port = 3000
+
+[health]
+path = "/healthz"
+
+[deploy]
+strategy = "blue-green"
+
+[deploy.hooks.pre_swap]
+command = ["node", "server/migrate.mjs"]
+timeout = "2m"
+env_from_secrets = { DATABASE_URL = "MIGRATION_DATABASE_URL" }
+"#;
+        let parsed: AppConfig = toml::from_str(toml).unwrap();
+        let hook = parsed.deploy.pre_swap_hook().expect("pre_swap hook parsed");
+        assert_eq!(hook.command, vec!["node", "server/migrate.mjs"]);
+        assert_eq!(hook.timeout, Duration::from_secs(120));
+        assert_eq!(
+            hook.env_from_secrets
+                .get("DATABASE_URL")
+                .map(String::as_str),
+            Some("MIGRATION_DATABASE_URL")
+        );
+
+        // JSON round-trip preserves duration as string (not float).
+        let json_val = serde_json::to_value(&parsed.deploy).unwrap();
+        assert_eq!(json_val["hooks"]["pre_swap"]["timeout"], "120s");
+        let round_tripped: DeployConfig = serde_json::from_value(json_val).unwrap();
+        assert_eq!(round_tripped.pre_swap_hook(), Some(hook));
+
+        // TOML round-trip preserves all fields.
+        let serialized_toml = toml::to_string_pretty(&parsed).unwrap();
+        let reparsed: AppConfig = toml::from_str(&serialized_toml).unwrap();
+        assert_eq!(reparsed.deploy.pre_swap_hook(), Some(hook));
+    }
+
+    #[test]
+    fn parse_pre_swap_hook_default_timeout() {
+        let toml = r#"
+[deploy.hooks.pre_swap]
+command = ["echo", "ok"]
+"#;
+        #[derive(Deserialize)]
+        struct Wrapper {
+            deploy: DeployConfig,
+        }
+        let w: Wrapper = toml::from_str(toml).unwrap();
+        let hook = w.deploy.pre_swap_hook().expect("pre_swap hook parsed");
+        assert_eq!(hook.timeout, DEFAULT_HOOK_TIMEOUT);
+        assert!(hook.env_from_secrets.is_empty());
+    }
+
+    #[test]
+    fn validate_pre_swap_hook_rejects_invalid_inputs() {
+        let cases = [
+            PreSwapHookConfig {
+                command: vec![],
+                timeout: Duration::from_secs(60),
+                env_from_secrets: BTreeMap::new(),
+            },
+            PreSwapHookConfig {
+                command: vec!["   ".to_string()],
+                timeout: Duration::from_secs(60),
+                env_from_secrets: BTreeMap::new(),
+            },
+            PreSwapHookConfig {
+                command: vec!["migrate".to_string()],
+                timeout: Duration::ZERO,
+                env_from_secrets: BTreeMap::new(),
+            },
+            PreSwapHookConfig {
+                command: vec!["migrate".to_string()],
+                timeout: Duration::from_secs(60),
+                env_from_secrets: BTreeMap::from([(
+                    "BAD-KEY".to_string(),
+                    "MIGRATION_URL".to_string(),
+                )]),
+            },
+            PreSwapHookConfig {
+                command: vec!["migrate".to_string()],
+                timeout: Duration::from_secs(60),
+                env_from_secrets: BTreeMap::from([(
+                    "LEAK".to_string(),
+                    "__deploy_key".to_string(),
+                )]),
+            },
+        ];
+        for hook in &cases {
+            assert!(
+                validate_pre_swap_hook(hook).is_err(),
+                "expected invalid hook: {hook:?}"
+            );
+        }
     }
 }

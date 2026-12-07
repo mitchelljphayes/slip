@@ -35,13 +35,14 @@ pub use caddy::{
     classify_host_tls, redact_external_error, resolve_route_tls, tls_policy_id,
 };
 pub use config::{
-    AppConfig, AppInfo, AppPreviewConfig, AuthConfig, CaddyConfig, CaddyTlsConfig, DeployConfig,
-    EnvFileConfig, HealthConfig, NetworkConfig, ReconcileConfig, RegistriesConfig, RegistryEntry,
-    ResolveMode, ResourceConfig, RouteEntry, RoutingConfig, RuntimeConfig, ServerConfig,
-    ServerDeployConfig, ServerPreviewConfig, SlipConfig, StorageConfig, TlsStrategy, VolumeConfig,
-    format_duration, is_ts_net_host, load_config, load_config_check, load_config_with_mode,
-    normalize_registry_url, parse_env_file, resolve_acme_email, resolve_env_vars,
-    resolve_env_vars_warn, validate_tls_strategy,
+    AppConfig, AppInfo, AppPreviewConfig, AuthConfig, CaddyConfig, CaddyTlsConfig,
+    DEFAULT_HOOK_TIMEOUT, DeployConfig, DeployHooksConfig, DeployUpdate, EnvFileConfig,
+    HealthConfig, NetworkConfig, PreSwapHookConfig, ReconcileConfig, RegistriesConfig,
+    RegistryEntry, ResolveMode, ResourceConfig, RouteEntry, RoutingConfig, RuntimeConfig,
+    ServerConfig, ServerDeployConfig, ServerPreviewConfig, SlipConfig, StorageConfig, TlsStrategy,
+    VolumeConfig, format_duration, is_ts_net_host, load_config, load_config_check,
+    load_config_with_mode, normalize_registry_url, parse_env_file, resolve_acme_email,
+    resolve_env_vars, resolve_env_vars_warn, validate_pre_swap_hook, validate_tls_strategy,
 };
 pub use db::Db;
 pub use deploy::{
@@ -75,7 +76,8 @@ pub use repo_config::{
     PreviewConfig, RemoteConfig, RepoConfig, RepoDeployConfig, RepoVolume, parse_repo_config,
 };
 pub use runtime::{
-    ContainerInfo, LogStream, LogStreamItem, PodInfo, RegistryCredentials, RuntimeBackend,
+    ContainerInfo, LogStream, LogStreamItem, OneShotResult, OneShotSpec, PodInfo,
+    RegistryCredentials, RuntimeBackend,
 };
 pub use secrets::SecretsStore;
 pub use state::{

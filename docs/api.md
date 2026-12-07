@@ -137,6 +137,7 @@ Authorization: Bearer <admin-token>
 | `accepted` | No | Deploy request received, queued for processing |
 | `pulling` | No | Pulling container images |
 | `configuring` | No | Configuring the deployment (networking, secrets) |
+| `running_hook` | No | Running the one-shot `[deploy.hooks.pre_swap]` container |
 | `starting` | No | Starting containers |
 | `health_checking` | No | Running health checks (readiness probe) |
 | `switching` | No | Switching traffic (blue-green swap) |

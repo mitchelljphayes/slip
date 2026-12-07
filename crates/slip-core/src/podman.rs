@@ -26,11 +26,12 @@ use tracing::{debug, info, warn};
 use crate::config::ResourceConfig;
 use crate::docker::{
     extract_file_from_tar, extract_host_port, parse_cpu_limit, parse_memory_limit,
-    parse_timestamped,
+    parse_timestamped, run_oneshot_bollard,
 };
 use crate::error::RuntimeError;
 use crate::runtime::{
-    ContainerInfo, LogStream, LogStreamItem, PodInfo, RegistryCredentials, RuntimeBackend,
+    ContainerInfo, LogStream, LogStreamItem, OneShotResult, OneShotSpec, PodInfo,
+    RegistryCredentials, RuntimeBackend,
 };
 
 /// Podman container runtime backend.
@@ -1448,6 +1449,13 @@ impl RuntimeBackend for PodmanBackend {
                 )))
             }
         })
+    }
+
+    fn run_oneshot<'a>(
+        &'a self,
+        spec: &'a OneShotSpec,
+    ) -> Pin<Box<dyn Future<Output = Result<OneShotResult, RuntimeError>> + Send + 'a>> {
+        Box::pin(async move { run_oneshot_bollard(&self.client, "podman", spec).await })
     }
 }
 

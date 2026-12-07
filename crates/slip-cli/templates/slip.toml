@@ -35,6 +35,16 @@ port = 3000
 # See docs/blue-green-contract.md (planned, SLIP-113) for the full contract.
 strategy = "blue-green"
 
+# Optional one-shot pre-swap hook (e.g. database migrations).
+# Runs before starting the new container (or stopping the old one in recreate).
+# Secrets named as values in env_from_secrets are excluded from the app container
+# and injected only into the hook under their target key.
+#
+# [deploy.hooks.pre_swap]
+# command = ["node", "server/migrate.mjs"]
+# timeout = "5m"
+# env_from_secrets = { DATABASE_URL = "MIGRATION_DATABASE_URL" }
+
 [defaults.resources]
 memory = "512m"
 cpus = "1.0"

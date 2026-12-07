@@ -206,7 +206,7 @@ pub struct RepoResourceConfig {
 /// Mirrors the server-side `DeployConfig` for the pushable subset.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RepoDeployConfig {
-    /// Deployment strategy: "blue-green" (default) or "rolling".
+    /// Deployment strategy: "blue-green" (default) or "recreate".
     pub strategy: Option<String>,
     /// Max time to wait for connections to drain before cutting over.
     #[serde(default, with = "option_duration_serde")]
@@ -214,6 +214,9 @@ pub struct RepoDeployConfig {
     /// Max time to wait for the deploy to complete.
     #[serde(default, with = "option_duration_serde")]
     pub timeout: Option<Duration>,
+    /// Deploy lifecycle hooks (`[deploy.hooks]`).
+    #[serde(default)]
+    pub hooks: Option<crate::config::DeployHooksConfig>,
 }
 
 /// Preview environment configuration.
@@ -836,6 +839,34 @@ expect_status = "99"
         assert!(
             msg.contains("100-599"),
             "prescriptive out-of-range message: {msg}"
+        );
+    }
+
+    #[test]
+    fn parse_repo_config_with_pre_swap_hook() {
+        let toml = r#"
+[app]
+name = "myapp"
+
+[deploy.hooks.pre_swap]
+command = ["node", "server/migrate.mjs"]
+timeout = "2m"
+env_from_secrets = { DATABASE_URL = "MIGRATION_DATABASE_URL" }
+"#;
+        let cfg = parse_repo_config(toml.as_bytes()).unwrap();
+        let hook = cfg
+            .deploy
+            .as_ref()
+            .and_then(|d| d.hooks.as_ref())
+            .and_then(|h| h.pre_swap.as_ref())
+            .expect("pre_swap hook parsed");
+        assert_eq!(hook.command, vec!["node", "server/migrate.mjs"]);
+        assert_eq!(hook.timeout, Duration::from_secs(120));
+        assert_eq!(
+            hook.env_from_secrets
+                .get("DATABASE_URL")
+                .map(String::as_str),
+            Some("MIGRATION_DATABASE_URL")
         );
     }
 }

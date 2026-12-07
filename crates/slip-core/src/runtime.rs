@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -536,6 +537,19 @@ pub trait RuntimeBackend: Send + Sync {
     /// Return the runtime name ("docker" or "podman").
     fn name(&self) -> &str;
 
+    /// Run an ephemeral one-shot container (e.g. a pre-swap deploy hook) to
+    /// completion or timeout, always cleaning up the container afterward.
+    fn run_oneshot<'a>(
+        &'a self,
+        _spec: &'a OneShotSpec,
+    ) -> Pin<Box<dyn Future<Output = Result<OneShotResult, RuntimeError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(RuntimeError::Unsupported(
+                "run_oneshot not implemented for this runtime".to_string(),
+            ))
+        })
+    }
+
     // ── Service-safe operations (SLIP-106 Part 3, default = Unsupported) ────
 
     /// Whether the connected runtime is rootful (the same rootful Podman/Docker
@@ -653,6 +667,49 @@ impl std::fmt::Debug for RegistryCredentials {
             .field("password", &"[REDACTED]")
             .finish()
     }
+}
+
+/// Specification for a one-shot ephemeral container (e.g. a pre-swap deploy hook).
+#[derive(Debug, Clone)]
+pub struct OneShotSpec {
+    /// App name (used for container naming and the `slip.hook_app` label).
+    pub app_name: String,
+    /// Hook name (e.g. `"pre_swap"`, used for container naming and the `slip.hook` label).
+    pub hook_name: String,
+    /// Image repository without tag (e.g. `"ghcr.io/org/app"`).
+    pub image: String,
+    /// Image tag (e.g. `"v1.2.3"`).
+    pub tag: String,
+    /// Exec-form command argv to execute in the container.
+    pub command: Vec<String>,
+    /// Environment variables (`KEY=VALUE`).
+    pub env_vars: Vec<String>,
+    /// Bridge network name (e.g. `"slip"`).
+    pub network: String,
+    /// Resource limits inherited from the app config.
+    pub resources: ResourceConfig,
+    /// Bind mounts inherited from merged app volumes.
+    pub volumes: Vec<MergedVolume>,
+    /// Maximum runtime before the container is stopped and removed.
+    pub timeout: Duration,
+    /// Optional slot populated with the container ID immediately after creation
+    /// and cleared once removed, so an outer deploy timeout can clean up the
+    /// container if the future is dropped mid-flight.
+    pub container_id_slot: Option<Arc<Mutex<Option<String>>>>,
+}
+
+/// Outcome of a one-shot container execution.
+///
+/// Raw stdout/stderr is deliberately never captured or returned so hook
+/// credentials cannot leak into deploy status, SQLite history, or daemon logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OneShotResult {
+    /// Container exited with status code 0.
+    Succeeded,
+    /// Container exited with a non-zero status code.
+    Failed { exit_code: i64 },
+    /// Container exceeded `spec.timeout` and was stopped and removed.
+    TimedOut { duration: Duration },
 }
 
 /// Info about a deployed pod.

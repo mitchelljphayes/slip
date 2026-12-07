@@ -15,7 +15,7 @@ use crate::config::{AppConfig, SlipConfig};
 use crate::db::Db;
 use crate::error::HealthError;
 use crate::health::HealthCheck;
-use crate::runtime::RuntimeBackend;
+use crate::runtime::{OneShotResult, OneShotSpec, RuntimeBackend};
 use crate::state;
 
 /// Format a [`HealthError`] into a SLIP-91 terminal-tagged reason string.
@@ -53,6 +53,8 @@ pub enum DeployStatus {
     Pulling,
     /// Extracting and merging repo config from the image.
     Configuring,
+    /// Running the one-shot pre-swap deploy hook.
+    RunningHook,
     Starting,
     HealthChecking,
     Switching,
@@ -76,6 +78,7 @@ impl<'de> serde::Deserialize<'de> for DeployStatus {
             "accepted" => Ok(Self::Accepted),
             "pulling" => Ok(Self::Pulling),
             "configuring" => Ok(Self::Configuring),
+            "running_hook" => Ok(Self::RunningHook),
             "starting" => Ok(Self::Starting),
             "health_checking" => Ok(Self::HealthChecking),
             "switching" => Ok(Self::Switching),
@@ -270,6 +273,9 @@ pub(crate) struct DeploySharedState<'a> {
     pub registries: Vec<crate::registry::ResolvedRegistry>,
     pub secrets_store: Option<&'a crate::secrets::SecretsStore>,
     pub services: Option<&'a crate::services::ServiceController>,
+    /// Tracks the running one-shot hook container ID so an outer deploy timeout
+    /// can stop and remove it if `execute_deploy_inner` is cancelled mid-flight.
+    pub active_hook_container: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 // ─── Core orchestrator ────────────────────────────────────────────────────────
@@ -292,6 +298,7 @@ pub async fn execute_deploy(state: Arc<AppState>, mut ctx: DeployContext) {
         .map(|cfg| resolve_deploy_timeout(&state.config, &cfg.deploy))
         .unwrap_or_else(|| std::time::Duration::from_secs(600));
 
+    let active_hook_container = Arc::new(std::sync::Mutex::new(None));
     let shared = DeploySharedState {
         config: &state.config,
         apps: &state.apps,
@@ -301,6 +308,7 @@ pub async fn execute_deploy(state: Arc<AppState>, mut ctx: DeployContext) {
         registries: crate::registry::merged_registry_table(&state.config, &state.secrets_store),
         secrets_store: Some(&state.secrets_store),
         services: state.services.as_deref(),
+        active_hook_container: active_hook_container.clone(),
     };
 
     let result = tokio::time::timeout(
@@ -320,11 +328,39 @@ pub async fn execute_deploy(state: Arc<AppState>, mut ctx: DeployContext) {
             // Inner function handled success/failure recording internally.
         }
         Err(_elapsed) => {
-            let msg = format!(
-                "[health_check_timeout] deploy timed out after {} (health check never passed)",
-                format_duration(timeout_dur)
-            );
+            let msg = if ctx.status == DeployStatus::RunningHook {
+                format!(
+                    "[hook_timeout] deploy timed out after {} while running pre_swap hook",
+                    format_duration(timeout_dur)
+                )
+            } else {
+                format!(
+                    "[health_check_timeout] deploy timed out after {} (health check never passed)",
+                    format_duration(timeout_dur)
+                )
+            };
             ctx.fail(&msg);
+
+            // Clean up any orphaned hook container that was still running when the
+            // outer deploy timeout cancelled execute_deploy_inner.
+            if let Some(id) = active_hook_container
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+            {
+                tracing::warn!(
+                    container = %id,
+                    app = %ctx.app,
+                    "deploy timed out; cleaning up orphaned pre_swap hook container"
+                );
+                if let Err(e) = state.runtime.stop_and_remove(&id).await {
+                    tracing::error!(
+                        container = %id,
+                        error = %e,
+                        "failed to clean up orphaned hook container after timeout"
+                    );
+                }
+            }
 
             // SLIP-91: clean up the orphaned new container. The timeout killed
             // execute_deploy_inner before its own cleanup paths could run, so the
@@ -580,8 +616,51 @@ pub(crate) async fn execute_deploy_inner(
         }
     }
 
-    match effective_config.deploy.strategy.as_str() {
-        "blue-green" => {
+    enum Strategy {
+        BlueGreen,
+        Recreate,
+    }
+    let strategy = match effective_config.deploy.strategy.as_str() {
+        "blue-green" => Strategy::BlueGreen,
+        "recreate" => Strategy::Recreate,
+        other => {
+            ctx.fail(&format!(
+                "[unknown_strategy] unknown deploy strategy: {other}"
+            ));
+            record_deploy(&shared, ctx);
+            set_app_failed(shared.app_states, &app_name);
+            return;
+        }
+    };
+
+    // ── PRE-SWAP HOOK ────────────────────────────────────────────────────────
+    // Runs before starting the new container (blue-green), before stopping the
+    // old container (recreate), and before deploy_pod (pod). Skipped on rollback.
+    if let Some(hook) = effective_config.deploy.pre_swap_hook() {
+        if ctx.triggered_by == TriggerSource::Rollback {
+            tracing::info!(
+                app = %app_name,
+                deploy_id = %ctx.id,
+                "skipping pre_swap hook on rollback"
+            );
+        } else if !run_pre_swap_hook(
+            &shared,
+            runtime,
+            ctx,
+            &effective_config,
+            hook,
+            &merged,
+            &env_vars,
+            &app_name,
+        )
+        .await
+        {
+            return;
+        }
+    }
+
+    match strategy {
+        Strategy::BlueGreen => {
             if is_pod {
                 execute_blue_green_deploy_pod(
                     &shared,
@@ -612,7 +691,7 @@ pub(crate) async fn execute_deploy_inner(
                 .await;
             }
         }
-        "recreate" => {
+        Strategy::Recreate => {
             if is_pod {
                 // TODO: implement recreate for pod path
                 tracing::warn!(
@@ -648,14 +727,6 @@ pub(crate) async fn execute_deploy_inner(
                 .await;
             }
         }
-        other => {
-            ctx.fail(&format!(
-                "[unknown_strategy] unknown deploy strategy: {other}"
-            ));
-            record_deploy(&shared, ctx);
-            set_app_failed(shared.app_states, &app_name);
-            return;
-        }
     }
 
     // ── COMPLETED ────────────────────────────────────────────────────────────
@@ -669,6 +740,156 @@ pub(crate) async fn execute_deploy_inner(
             deploy_id = %ctx.id,
             "deploy completed"
         );
+    }
+}
+
+// ─── Pre-swap hook execution ──────────────────────────────────────────────────
+
+/// Build the environment vector for a pre-swap hook container.
+///
+/// Starts with the resolved app environment (including service bindings, minus
+/// hook-only secret keys) and overlays each `TARGET_ENV = "SECRET_KEY"` entry
+/// from `SecretsStore`. Fails closed with `[hook_secret_missing]` if any
+/// referenced secret key is absent.
+pub(crate) fn resolve_hook_env_vars(
+    base_env: &[String],
+    hook: &crate::config::PreSwapHookConfig,
+    secrets_store: Option<&crate::secrets::SecretsStore>,
+    app_name: &str,
+) -> Result<Vec<String>, String> {
+    let mut hook_env = base_env.to_vec();
+    for (target_env, secret_key) in &hook.env_from_secrets {
+        let secret_val = match secrets_store {
+            Some(store) => match store.get(app_name, secret_key) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    return Err(format!(
+                        "[hook_secret_missing] pre_swap hook secret '{secret_key}' (mapped to '{target_env}') is not set for app '{app_name}' — run `slip secrets set {app_name} {secret_key}=<value>` and retry"
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "[hook_secret_missing] failed to read secret '{secret_key}' for pre_swap hook on app '{app_name}': {e}"
+                    ));
+                }
+            },
+            None => {
+                return Err(format!(
+                    "[hook_secret_missing] pre_swap hook secret '{secret_key}' (mapped to '{target_env}') is not set for app '{app_name}' — run `slip secrets set {app_name} {secret_key}=<value>` and retry"
+                ));
+            }
+        };
+
+        let prefix = format!("{target_env}=");
+        hook_env.retain(|entry| !entry.starts_with(&prefix));
+        hook_env.push(format!("{target_env}={secret_val}"));
+    }
+
+    Ok(hook_env)
+}
+
+/// Execute the configured `pre_swap` one-shot hook using the deployed image.
+///
+/// Returns `true` if the hook exited with status 0, or `false` if it failed
+/// (after recording the failure on `ctx` and app state).
+#[allow(clippy::too_many_arguments)]
+async fn run_pre_swap_hook(
+    shared: &DeploySharedState<'_>,
+    runtime: &dyn RuntimeBackend,
+    ctx: &mut DeployContext,
+    effective_config: &AppConfig,
+    hook: &crate::config::PreSwapHookConfig,
+    merged: &Option<crate::merge::MergedConfig>,
+    app_env_vars: &[String],
+    app_name: &str,
+) -> bool {
+    let hook_env = match resolve_hook_env_vars(app_env_vars, hook, shared.secrets_store, app_name) {
+        Ok(env) => env,
+        Err(reason) => {
+            ctx.fail(&reason);
+            record_deploy(shared, ctx);
+            set_app_failed(shared.app_states, app_name);
+            return false;
+        }
+    };
+
+    ctx.status = DeployStatus::RunningHook;
+    record_deploy(shared, ctx);
+    tracing::info!(
+        app = %app_name,
+        deploy_id = %ctx.id,
+        image = %ctx.image,
+        tag = %ctx.tag,
+        timeout = ?hook.timeout,
+        "running pre_swap hook"
+    );
+
+    let hook_volumes: Vec<crate::merge::MergedVolume> = merged
+        .as_ref()
+        .map(|m| m.volumes.clone())
+        .unwrap_or_else(|| {
+            effective_config
+                .volumes
+                .iter()
+                .map(|v| crate::merge::MergedVolume {
+                    host_path: v.host_path.clone(),
+                    mount_path: v.mount_path.clone(),
+                    read_only: v.read_only,
+                })
+                .collect()
+        });
+
+    let spec = OneShotSpec {
+        app_name: app_name.to_string(),
+        hook_name: "pre_swap".to_string(),
+        image: ctx.image.clone(),
+        tag: ctx.tag.clone(),
+        command: hook.command.clone(),
+        env_vars: hook_env,
+        network: effective_config.network.name.clone(),
+        resources: effective_config.resources.clone(),
+        volumes: hook_volumes,
+        timeout: hook.timeout,
+        container_id_slot: Some(shared.active_hook_container.clone()),
+    };
+
+    match runtime.run_oneshot(&spec).await {
+        Ok(OneShotResult::Succeeded) => {
+            tracing::info!(
+                app = %app_name,
+                deploy_id = %ctx.id,
+                "pre_swap hook succeeded"
+            );
+            true
+        }
+        Ok(OneShotResult::Failed { exit_code }) => {
+            // Omit raw container output so migration tools printing connection
+            // strings or passwords cannot leak credentials into status, DB, or logs.
+            let reason = format!(
+                "[hook_failed] pre_swap hook exited with code {exit_code} \
+                 (hook output is omitted to prevent credential exposure)"
+            );
+            ctx.fail(&reason);
+            record_deploy(shared, ctx);
+            set_app_failed(shared.app_states, app_name);
+            false
+        }
+        Ok(OneShotResult::TimedOut { duration }) => {
+            let reason = format!(
+                "[hook_timeout] pre_swap hook timed out after {}",
+                format_duration(duration)
+            );
+            ctx.fail(&reason);
+            record_deploy(shared, ctx);
+            set_app_failed(shared.app_states, app_name);
+            false
+        }
+        Err(e) => {
+            ctx.fail(&format!("[hook_failed] pre_swap hook failed to run: {e}"));
+            record_deploy(shared, ctx);
+            set_app_failed(shared.app_states, app_name);
+            false
+        }
     }
 }
 
@@ -1891,12 +2112,24 @@ pub(crate) fn resolve_env_vars_for_app(
         }
     }
 
+    // Keys referenced as source secrets in [deploy.hooks.pre_swap].env_from_secrets
+    // are scoped to the one-shot hook container and excluded from the long-lived app.
+    let hook_only_secret_keys: std::collections::HashSet<&str> = app_config
+        .deploy
+        .pre_swap_hook()
+        .map(|h| h.env_from_secrets.values().map(String::as_str).collect())
+        .unwrap_or_default();
+
     // Inject secrets — they override env vars with matching keys
     if let Some(store) = secrets_store
         && let Ok(secrets) = store.get_all(app_name)
     {
         let env_keys: std::collections::HashSet<String> = app_config.env.keys().cloned().collect();
+        let mut injected_count = 0usize;
         for (key, value) in &secrets {
+            if hook_only_secret_keys.contains(key.as_str()) {
+                continue;
+            }
             if env_keys.contains(key) {
                 tracing::warn!(
                     app = app_name,
@@ -1907,11 +2140,12 @@ pub(crate) fn resolve_env_vars_for_app(
             // Remove any existing entry for this key from vars
             vars.retain(|v| !v.starts_with(&format!("{key}=")));
             vars.push(format!("{key}={value}"));
+            injected_count += 1;
         }
-        if !secrets.is_empty() {
+        if injected_count > 0 {
             tracing::info!(
                 app = app_name,
-                secret_count = secrets.len(),
+                secret_count = injected_count,
                 "injected secrets into env vars"
             );
         }
@@ -1990,6 +2224,15 @@ mod tests {
         /// Used by the two-registry integration test to assert per-image
         /// resolver wiring (SLIP-105 review #4). Existing tests ignore it.
         pulled_credentials: Arc<Mutex<Vec<Option<RegistryCredentials>>>>,
+        /// Result returned by `run_oneshot` (defaults to `Ok(OneShotResult::Succeeded)`).
+        oneshot_result: Result<OneShotResult, RuntimeError>,
+        /// If true, `run_oneshot` populates `container_id_slot` with `"mock-hook-container-id"`
+        /// and sleeps forever (for outer deploy timeout cleanup tests).
+        hung_oneshot: bool,
+        /// Captured `OneShotSpec`s passed to `run_oneshot`.
+        recorded_oneshot_specs: Arc<Mutex<Vec<OneShotSpec>>>,
+        /// Captured env vars passed to `create_and_start`.
+        recorded_app_env: Arc<Mutex<Vec<Vec<String>>>>,
     }
 
     impl MockDocker {
@@ -2015,6 +2258,10 @@ mod tests {
                 teardown_count: Arc::new(AtomicU32::new(0)),
                 call_log: Arc::new(Mutex::new(Vec::new())),
                 pulled_credentials: Arc::new(Mutex::new(Vec::new())),
+                oneshot_result: Ok(OneShotResult::Succeeded),
+                hung_oneshot: false,
+                recorded_oneshot_specs: Arc::new(Mutex::new(Vec::new())),
+                recorded_app_env: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -2178,7 +2425,7 @@ mod tests {
             _image: &'a str,
             _tag: &'a str,
             _container_port: u16,
-            _env_vars: Vec<String>,
+            env_vars: Vec<String>,
             _network: &'a str,
             _resources: &'a crate::config::ResourceConfig,
             _volumes: &'a [crate::merge::MergedVolume],
@@ -2189,6 +2436,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push("create_and_start".to_string());
+            self.recorded_app_env.lock().unwrap().push(env_vars);
             let result = Ok((self.container_id.clone(), self.container_port));
             Box::pin(async move { result })
         }
@@ -2333,6 +2581,7 @@ mod tests {
                     + 'a,
             >,
         > {
+            self.call_log.lock().unwrap().push("deploy_pod".to_string());
             if self.pod_port.is_some() {
                 let info = crate::runtime::PodInfo {
                     name: _name.to_string(),
@@ -2412,6 +2661,38 @@ mod tests {
         > {
             // The deploy tests don't exercise log streaming; return an empty stream.
             Box::pin(futures_util::stream::empty())
+        }
+
+        fn run_oneshot<'a>(
+            &'a self,
+            spec: &'a OneShotSpec,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<OneShotResult, RuntimeError>> + Send + 'a>,
+        > {
+            self.call_log
+                .lock()
+                .unwrap()
+                .push("run_oneshot".to_string());
+            self.recorded_oneshot_specs
+                .lock()
+                .unwrap()
+                .push(spec.clone());
+            if self.hung_oneshot {
+                if let Some(ref slot) = spec.container_id_slot
+                    && let Ok(mut guard) = slot.lock()
+                {
+                    *guard = Some("mock-hook-container-id".to_string());
+                }
+                return Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(u64::MAX)).await;
+                    Ok(OneShotResult::Succeeded)
+                });
+            }
+            let result = match &self.oneshot_result {
+                Ok(res) => Ok(res.clone()),
+                Err(e) => Err(clone_runtime_error(e)),
+            };
+            Box::pin(async move { result })
         }
     }
 
@@ -2600,6 +2881,7 @@ mod tests {
                 // Zero drain timeout so tests don't sleep.
                 drain_timeout: Duration::ZERO,
                 timeout: None,
+                hooks: None,
             },
             env: HashMap::new(),
             env_file: None,
@@ -2637,6 +2919,7 @@ mod tests {
             registries: Vec::new(),
             secrets_store: None,
             services: None,
+            active_hook_container: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -2658,6 +2941,7 @@ mod tests {
             registries: Vec::new(),
             secrets_store: None,
             services: None,
+            active_hook_container: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -2679,6 +2963,7 @@ mod tests {
             registries,
             secrets_store: None,
             services: None,
+            active_hook_container: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -3968,6 +4253,7 @@ container = "web"
                 strategy: "recreate".to_string(),
                 drain_timeout: Duration::ZERO,
                 timeout: None,
+                hooks: None,
             },
             ..test_app_config()
         }
@@ -4929,5 +5215,559 @@ container = "web"
         assert_eq!(app.status, AppStatus::Failed);
 
         drop(guard);
+    }
+
+    // ── Pre-swap hook tests ──────────────────────────────────────────────────
+
+    fn hook_cfg(
+        command: &[&str],
+        timeout: Duration,
+        env_from_secrets: &[(&str, &str)],
+    ) -> crate::config::PreSwapHookConfig {
+        crate::config::PreSwapHookConfig {
+            command: command.iter().map(|s| (*s).to_string()).collect(),
+            timeout,
+            env_from_secrets: env_from_secrets
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        }
+    }
+
+    fn running_old_state() -> AppRuntimeState {
+        AppRuntimeState {
+            status: AppStatus::Running,
+            current_tag: Some("v0.9.0".to_string()),
+            current_container_id: Some("old-container-id".to_string()),
+            current_port: Some(12345),
+            ..Default::default()
+        }
+    }
+
+    struct HookHarness {
+        _tmp: tempfile::TempDir,
+        config: SlipConfig,
+        apps: RwLock<HashMap<String, AppConfig>>,
+        app_states: RwLock<HashMap<String, AppRuntimeState>>,
+        deploys: DashMap<String, DeployContext>,
+        secrets: crate::secrets::SecretsStore,
+    }
+
+    impl HookHarness {
+        fn new(app: AppConfig, initial_state: Option<AppRuntimeState>) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = test_slip_config(tmp.path().to_path_buf());
+            let secrets = crate::secrets::SecretsStore::new(tmp.path().join("secrets")).unwrap();
+            let mut states = HashMap::new();
+            if let Some(st) = initial_state {
+                states.insert("testapp".to_string(), st);
+            }
+            Self {
+                _tmp: tmp,
+                config,
+                apps: RwLock::new(HashMap::from([("testapp".to_string(), app)])),
+                app_states: RwLock::new(states),
+                deploys: DashMap::new(),
+                secrets,
+            }
+        }
+
+        async fn run(&self, docker: &MockDocker, mut ctx: DeployContext) -> DeployContext {
+            let mut shared = make_shared(&self.config, &self.apps, &self.app_states, &self.deploys);
+            shared.secrets_store = Some(&self.secrets);
+            execute_deploy_inner(
+                shared,
+                docker,
+                &MockCaddy::success(),
+                &MockHealth::passing(),
+                &mut ctx,
+            )
+            .await;
+            ctx
+        }
+    }
+
+    #[test]
+    fn test_secret_scoping_and_missing_secret_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::secrets::SecretsStore::new(tmp.path().join("secrets")).unwrap();
+        store
+            .set("testapp", "DATABASE_URL", "postgres://app:app_pw@pg/db")
+            .unwrap();
+        store
+            .set(
+                "testapp",
+                "MIGRATION_DATABASE_URL",
+                "postgres://migrator:mig_pw@pg/db",
+            )
+            .unwrap();
+        store.set("testapp", "API_KEY", "runtime-api-key").unwrap();
+
+        let hook = hook_cfg(
+            &["node", "server/migrate.mjs"],
+            Duration::from_secs(120),
+            &[("DATABASE_URL", "MIGRATION_DATABASE_URL")],
+        );
+        let mut app = test_app_config();
+        app.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(hook.clone()),
+        });
+
+        let app_env = resolve_env_vars_for_app(&app, Some(&store), "testapp");
+        assert!(app_env.contains(&"DATABASE_URL=postgres://app:app_pw@pg/db".to_string()));
+        assert!(app_env.contains(&"API_KEY=runtime-api-key".to_string()));
+        assert!(
+            !app_env
+                .iter()
+                .any(|e| e.starts_with("MIGRATION_DATABASE_URL=") || e.contains("mig_pw")),
+            "hook-only secret must never enter app env: {app_env:?}"
+        );
+
+        let hook_env = resolve_hook_env_vars(&app_env, &hook, Some(&store), "testapp").unwrap();
+        assert!(hook_env.contains(&"DATABASE_URL=postgres://migrator:mig_pw@pg/db".to_string()));
+        assert!(!hook_env.contains(&"DATABASE_URL=postgres://app:app_pw@pg/db".to_string()));
+        assert!(hook_env.contains(&"API_KEY=runtime-api-key".to_string()));
+        assert!(
+            !hook_env
+                .iter()
+                .any(|e| e.starts_with("MIGRATION_DATABASE_URL="))
+        );
+
+        store.remove("testapp", "MIGRATION_DATABASE_URL").unwrap();
+        let err = resolve_hook_env_vars(&app_env, &hook, Some(&store), "testapp").unwrap_err();
+        assert!(err.starts_with("[hook_secret_missing]"), "got: {err}");
+        assert!(err.contains("slip secrets set testapp MIGRATION_DATABASE_URL=<value>"));
+        assert!(!err.contains("app_pw"));
+    }
+
+    #[tokio::test]
+    async fn test_pre_swap_hook_blue_green_pass_fail_timeout_and_missing_secret() {
+        let hook = hook_cfg(
+            &["node", "server/migrate.mjs"],
+            Duration::from_secs(120),
+            &[("DATABASE_URL", "MIGRATION_DATABASE_URL")],
+        );
+        let mut app = test_app_config();
+        app.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(hook),
+        });
+
+        // 1. Missing secret aborts before any container starts.
+        let h_missing = HookHarness::new(app.clone(), None);
+        let docker = MockDocker::new();
+        let ctx = h_missing.run(&docker, test_deploy_ctx()).await;
+        assert_eq!(ctx.status, DeployStatus::Failed);
+        assert!(
+            ctx.error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("[hook_secret_missing]")
+        );
+        assert!(
+            !docker
+                .call_log()
+                .lock()
+                .unwrap()
+                .contains(&"run_oneshot".to_string())
+        );
+        assert!(
+            !docker
+                .call_log()
+                .lock()
+                .unwrap()
+                .contains(&"create_and_start".to_string())
+        );
+
+        // 2. Passing hook runs before create_and_start with scoped credentials.
+        let h_ok = HookHarness::new(app.clone(), None);
+        h_ok.secrets
+            .set("testapp", "DATABASE_URL", "postgres://app:app_pw@pg/db")
+            .unwrap();
+        h_ok.secrets
+            .set(
+                "testapp",
+                "MIGRATION_DATABASE_URL",
+                "postgres://migrator:mig_pw@pg/db",
+            )
+            .unwrap();
+        let docker = MockDocker::new();
+        let ctx = h_ok.run(&docker, test_deploy_ctx()).await;
+        assert_eq!(ctx.status, DeployStatus::Completed);
+        {
+            let log = docker.call_log();
+            let log = log.lock().unwrap();
+            assert!(
+                log.iter().position(|s| s == "run_oneshot").unwrap()
+                    < log.iter().position(|s| s == "create_and_start").unwrap()
+            );
+        }
+        let spec = docker.recorded_oneshot_specs.lock().unwrap()[0].clone();
+        assert_eq!(spec.image, "ghcr.io/org/testapp");
+        assert_eq!(spec.tag, "v1.0.0");
+        assert!(
+            spec.env_vars
+                .contains(&"DATABASE_URL=postgres://migrator:mig_pw@pg/db".to_string())
+        );
+        let runtime_env = docker.recorded_app_env.lock().unwrap()[0].clone();
+        assert!(runtime_env.contains(&"DATABASE_URL=postgres://app:app_pw@pg/db".to_string()));
+        assert!(!runtime_env.iter().any(|e| e.contains("mig_pw")));
+
+        // 3. Non-zero exit aborts before start and preserves old container.
+        let h_fail = HookHarness::new(app.clone(), Some(running_old_state()));
+        h_fail
+            .secrets
+            .set("testapp", "MIGRATION_DATABASE_URL", "postgres://mig@pg/db")
+            .unwrap();
+        let mut docker = MockDocker::new();
+        docker.oneshot_result = Ok(OneShotResult::Failed { exit_code: 2 });
+        let ctx = h_fail.run(&docker, test_deploy_ctx()).await;
+        assert_eq!(ctx.status, DeployStatus::Failed);
+        let err = ctx.error.as_deref().unwrap_or("");
+        assert!(
+            err.starts_with("[hook_failed]") && err.contains("code 2"),
+            "unexpected hook failure error: {err}"
+        );
+        assert!(
+            !docker
+                .call_log()
+                .lock()
+                .unwrap()
+                .contains(&"create_and_start".to_string())
+        );
+        assert_eq!(
+            h_fail.app_states.read().await["testapp"]
+                .current_container_id
+                .as_deref(),
+            Some("old-container-id")
+        );
+
+        // 4. Timeout aborts before start with [hook_timeout].
+        let mut docker = MockDocker::new();
+        docker.oneshot_result = Ok(OneShotResult::TimedOut {
+            duration: Duration::from_secs(120),
+        });
+        let ctx = h_fail.run(&docker, test_deploy_ctx()).await;
+        assert_eq!(ctx.status, DeployStatus::Failed);
+        let err = ctx.error.as_deref().unwrap_or("");
+        assert!(err.starts_with("[hook_timeout]") && err.contains("2m0s"));
+        assert!(
+            !docker
+                .call_log()
+                .lock()
+                .unwrap()
+                .contains(&"create_and_start".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pre_swap_hook_recreate_runs_before_stopping_old() {
+        let mut app = recreate_app_config();
+        app.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(hook_cfg(&["./migrate"], Duration::from_secs(60), &[])),
+        });
+
+        // Passing hook executes strictly before stop_container.
+        let h_ok = HookHarness::new(app.clone(), Some(running_old_state()));
+        let docker = MockDocker::new();
+        let ctx = h_ok.run(&docker, test_deploy_ctx()).await;
+        assert_eq!(ctx.status, DeployStatus::Completed);
+        {
+            let log = docker.call_log();
+            let log = log.lock().unwrap();
+            assert!(
+                log.iter().position(|s| s == "run_oneshot").unwrap()
+                    < log.iter().position(|s| s == "stop_container").unwrap()
+            );
+        }
+
+        // Failing hook leaves the old container untouched (zero downtime).
+        let h_fail = HookHarness::new(app, Some(running_old_state()));
+        let mut docker = MockDocker::new();
+        docker.oneshot_result = Ok(OneShotResult::Failed { exit_code: 1 });
+        let ctx = h_fail.run(&docker, test_deploy_ctx()).await;
+        assert_eq!(ctx.status, DeployStatus::Failed);
+        let log = docker.call_log();
+        let log = log.lock().unwrap();
+        assert!(log.contains(&"run_oneshot".to_string()));
+        assert!(!log.contains(&"stop_container".to_string()));
+        assert!(!log.contains(&"create_and_start".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_pre_swap_hook_pod_runs_before_deploy_pod() {
+        let slip_toml = br#"
+[app]
+name = "testapp"
+kind = "pod"
+manifest = "pod.yaml"
+
+[routing]
+port = 3000
+container = "web"
+
+[deploy.hooks.pre_swap]
+command = ["node", "migrate.mjs"]
+"#;
+        let pod_yaml = br#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: testapp
+spec:
+  containers:
+    - name: web
+      image: ghcr.io/org/testapp:latest
+      ports:
+        - containerPort: 3000
+"#;
+
+        let h = HookHarness::new(test_app_config(), None);
+        let docker = MockDocker::with_pod_support(slip_toml.to_vec(), pod_yaml.to_vec(), 40001);
+        let ctx = h.run(&docker, test_deploy_ctx()).await;
+        assert_eq!(ctx.status, DeployStatus::Completed);
+        {
+            let log = docker.call_log();
+            let log = log.lock().unwrap();
+            assert!(
+                log.iter().position(|s| s == "run_oneshot").unwrap()
+                    < log.iter().position(|s| s == "deploy_pod").unwrap()
+            );
+        }
+
+        let mut docker_fail =
+            MockDocker::with_pod_support(slip_toml.to_vec(), pod_yaml.to_vec(), 40001);
+        docker_fail.oneshot_result = Ok(OneShotResult::Failed { exit_code: 1 });
+        let ctx = h.run(&docker_fail, test_deploy_ctx()).await;
+        assert_eq!(ctx.status, DeployStatus::Failed);
+        assert!(
+            ctx.error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("[hook_failed]")
+        );
+        assert!(
+            !docker_fail
+                .call_log()
+                .lock()
+                .unwrap()
+                .contains(&"deploy_pod".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pre_swap_hook_skipped_on_rollback() {
+        let mut app = test_app_config();
+        app.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(hook_cfg(
+                &["./migrate"],
+                Duration::from_secs(60),
+                &[("DATABASE_URL", "MIGRATION_DATABASE_URL")],
+            )),
+        });
+        let h = HookHarness::new(app, None);
+        h.secrets
+            .set("testapp", "MIGRATION_DATABASE_URL", "postgres://mig@pg/db")
+            .unwrap();
+
+        let docker = MockDocker::new();
+        let rollback_ctx = DeployContext::new(
+            "dep_rb001".to_string(),
+            "testapp".to_string(),
+            "ghcr.io/org/testapp".to_string(),
+            "v0.9.0".to_string(),
+            TriggerSource::Rollback,
+        );
+        let ctx = h.run(&docker, rollback_ctx).await;
+
+        assert_eq!(ctx.status, DeployStatus::Completed);
+        assert!(
+            !docker
+                .call_log()
+                .lock()
+                .unwrap()
+                .contains(&"run_oneshot".to_string())
+        );
+        assert!(
+            !docker.recorded_app_env.lock().unwrap()[0]
+                .iter()
+                .any(|e| e.starts_with("MIGRATION_DATABASE_URL="))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_outer_deploy_timeout_during_hook_cleans_up_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = test_slip_config(tmp.path().to_path_buf());
+        config.deploy = Some(crate::config::ServerDeployConfig {
+            timeout: Duration::from_secs(5),
+            preview_timeout: Duration::from_secs(5),
+            domain: None,
+            tls: crate::config::TlsStrategy::Acme,
+        });
+
+        let mut app = test_app_config();
+        app.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(hook_cfg(&["sleep", "999"], Duration::from_secs(300), &[])),
+        });
+
+        let mut mock = MockDocker::new();
+        mock.hung_oneshot = true;
+        let stop_count = mock.stop_count();
+        let state = Arc::new(AppState {
+            config,
+            apps: Arc::new(RwLock::new(HashMap::from([("testapp".to_string(), app)]))),
+            config_dir: tmp.path().to_path_buf(),
+            deploy_locks: DashMap::new(),
+            runtime: Arc::new(mock),
+            caddy: crate::caddy::CaddyClient::new("http://127.0.0.1:1".to_string()),
+            health: crate::health::HealthChecker::new(),
+            app_states: RwLock::new(HashMap::new()),
+            deploys: DashMap::new(),
+            db: Db::open_in_memory().unwrap(),
+            started_at: Utc::now(),
+            preview_states: Arc::new(DashMap::new()),
+            preview_locks: DashMap::new(),
+            renew_locks: DashMap::new(),
+            secrets_store: crate::secrets::SecretsStore::new(tmp.path().join("secrets")).unwrap(),
+            services: None,
+        });
+
+        execute_deploy(state.clone(), test_deploy_ctx()).await;
+
+        let recorded = state.deploys.get("testapp").unwrap();
+        assert_eq!(recorded.status, DeployStatus::Failed);
+        assert!(
+            recorded
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("[hook_timeout]")
+        );
+        assert_eq!(stop_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_failed_hook_never_leaks_secret_to_status_db_or_logs() {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct LogCapture(Arc<Mutex<Vec<String>>>);
+        struct Visitor(String);
+        impl tracing::field::Visit for Visitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={:?} ", field.name(), value);
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={} ", field.name(), value);
+            }
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCapture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut v = Visitor(String::new());
+                event.record(&mut v);
+                self.0.lock().unwrap().push(v.0);
+            }
+        }
+
+        const SENTINEL: &str = "SENTINEL_HOOK_SECRET_DO_NOT_LEAK";
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app_config();
+        app.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(hook_cfg(
+                &["sh", "-c", "echo \"$DATABASE_URL\"; exit 42"],
+                Duration::from_secs(60),
+                &[("DATABASE_URL", "MIGRATION_DATABASE_URL")],
+            )),
+        });
+
+        let secrets = crate::secrets::SecretsStore::new(tmp.path().join("secrets")).unwrap();
+        secrets
+            .set(
+                "testapp",
+                "MIGRATION_DATABASE_URL",
+                &format!("postgres://migrator:{SENTINEL}@pg/app"),
+            )
+            .unwrap();
+
+        let mut mock = MockDocker::new();
+        mock.oneshot_result = Ok(OneShotResult::Failed { exit_code: 42 });
+        let recorded_specs = mock.recorded_oneshot_specs.clone();
+
+        let state = Arc::new(AppState {
+            config: test_slip_config(tmp.path().to_path_buf()),
+            apps: Arc::new(RwLock::new(HashMap::from([("testapp".to_string(), app)]))),
+            config_dir: tmp.path().to_path_buf(),
+            deploy_locks: DashMap::new(),
+            runtime: Arc::new(mock),
+            caddy: crate::caddy::CaddyClient::new("http://127.0.0.1:1".to_string()),
+            health: crate::health::HealthChecker::new(),
+            app_states: RwLock::new(HashMap::new()),
+            deploys: DashMap::new(),
+            db: Db::open_in_memory().unwrap(),
+            started_at: Utc::now(),
+            preview_states: Arc::new(DashMap::new()),
+            preview_locks: DashMap::new(),
+            renew_locks: DashMap::new(),
+            secrets_store: secrets,
+            services: None,
+        });
+
+        let captured_logs = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(LogCapture(captured_logs.clone()));
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        tracing::callsite::rebuild_interest_cache();
+        let ctx = test_deploy_ctx();
+        let deploy_id = ctx.id.clone();
+
+        execute_deploy(state.clone(), ctx)
+            .with_subscriber(dispatch.clone())
+            .await;
+
+        // Confirm the secret actually reached the hook container env.
+        let specs = recorded_specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].env_vars.iter().any(|e| e.contains(SENTINEL)));
+
+        // Live deploy status must carry an actionable reason and no sentinel.
+        let live = state.deploys.get("testapp").expect("live deploy recorded");
+        assert_eq!(live.status, DeployStatus::Failed);
+        let err = live.error.as_deref().unwrap_or("");
+        assert!(err.starts_with("[hook_failed]"), "got: {err}");
+        assert!(err.contains("code 42"), "got: {err}");
+        assert!(
+            !err.contains(SENTINEL),
+            "sentinel leaked into status: {err}"
+        );
+
+        // Persisted SQLite deploy history must not contain the sentinel.
+        let stored = state
+            .db
+            .get_deploy(&deploy_id)
+            .expect("db query")
+            .expect("deploy persisted");
+        let stored_err = stored.error.as_deref().unwrap_or("");
+        assert!(stored_err.starts_with("[hook_failed]"), "got: {stored_err}");
+        assert!(
+            !stored_err.contains(SENTINEL),
+            "sentinel leaked into sqlite: {stored_err}"
+        );
+
+        // Captured tracing logs must not contain the sentinel.
+        let logs = captured_logs.lock().unwrap().join("\n");
+        assert!(
+            logs.contains("[hook_failed]"),
+            "expected deploy failure event in captured logs: {logs}"
+        );
+        assert!(
+            !logs.contains(SENTINEL),
+            "sentinel leaked into logs: {logs}"
+        );
     }
 }

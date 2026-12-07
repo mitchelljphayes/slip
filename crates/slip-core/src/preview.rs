@@ -480,6 +480,7 @@ fn update_preview_deploy_status(
         DeployStatus::Accepted
         | DeployStatus::Pulling
         | DeployStatus::Configuring
+        | DeployStatus::RunningHook
         | DeployStatus::Starting
         | DeployStatus::HealthChecking
         | DeployStatus::Switching
@@ -1969,6 +1970,7 @@ mod tests {
                 strategy: "blue-green".to_string(),
                 drain_timeout: Duration::ZERO,
                 timeout: None,
+                hooks: None,
             },
             env: HashMap::new(),
             env_file: None,
