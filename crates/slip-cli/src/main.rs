@@ -772,6 +772,19 @@ fn deploy_wait_exit_code(status: &str) -> i32 {
     }
 }
 
+/// Determine the exit code for a failed deploy based on its SLIP-91 error tag.
+///
+/// `[hook_timeout]` maps to `output::TIMEOUT` (6); `[hook_failed]`,
+/// `[hook_secret_missing]`, and other deploy failures map to
+/// `output::DEPLOY_FAILED` (5).
+fn deploy_failure_exit_code(error: &str) -> i32 {
+    if error.starts_with("[hook_timeout]") {
+        output::TIMEOUT
+    } else {
+        output::DEPLOY_FAILED
+    }
+}
+
 /// Terminal deploy statuses.
 fn is_terminal_deploy_status(status: &str) -> bool {
     matches!(status, "completed" | "failed")
@@ -1001,6 +1014,7 @@ async fn deploy(
                 let reason = status_resp
                     .error
                     .unwrap_or_else(|| "unknown error".to_string());
+                let exit_code = deploy_failure_exit_code(&reason);
                 if json {
                     let event = serde_json::json!({
                         "event": "failed",
@@ -1016,7 +1030,7 @@ async fn deploy(
                 } else {
                     eprintln!("✗ Deploy {deploy_id} failed: {reason}");
                 }
-                std::process::exit(output::DEPLOY_FAILED);
+                std::process::exit(exit_code);
             }
         }
 
@@ -3805,6 +3819,28 @@ mod tests {
     }
 
     #[test]
+    fn test_deploy_failure_exit_code_hook_tags() {
+        assert_eq!(
+            deploy_failure_exit_code("[hook_timeout] pre_swap hook timed out after 2m0s"),
+            output::TIMEOUT
+        );
+        assert_eq!(
+            deploy_failure_exit_code("[hook_failed] pre_swap hook exited with code 1: boom"),
+            output::DEPLOY_FAILED
+        );
+        assert_eq!(
+            deploy_failure_exit_code(
+                "[hook_secret_missing] pre_swap hook secret 'MIGRATION_DATABASE_URL' is not set"
+            ),
+            output::DEPLOY_FAILED
+        );
+        assert_eq!(
+            deploy_failure_exit_code("unknown error"),
+            output::DEPLOY_FAILED
+        );
+    }
+
+    #[test]
     fn test_deploy_wait_exit_code_in_progress() {
         assert_eq!(deploy_wait_exit_code("accepted"), -1);
         assert_eq!(deploy_wait_exit_code("pulling"), -1);
@@ -3812,6 +3848,7 @@ mod tests {
         assert_eq!(deploy_wait_exit_code("health_checking"), -1);
         assert_eq!(deploy_wait_exit_code("switching"), -1);
         assert_eq!(deploy_wait_exit_code("configuring"), -1);
+        assert_eq!(deploy_wait_exit_code("running_hook"), -1);
         assert_eq!(deploy_wait_exit_code("stopping_old"), -1);
         assert_eq!(deploy_wait_exit_code("removing_route"), -1);
         assert_eq!(deploy_wait_exit_code("restarting_old"), -1);
@@ -3827,6 +3864,7 @@ mod tests {
         assert!(!is_terminal_deploy_status("health_checking"));
         assert!(!is_terminal_deploy_status("switching"));
         assert!(!is_terminal_deploy_status("configuring"));
+        assert!(!is_terminal_deploy_status("running_hook"));
         assert!(!is_terminal_deploy_status("stopping_old"));
         assert!(!is_terminal_deploy_status("removing_route"));
         assert!(!is_terminal_deploy_status("restarting_old"));

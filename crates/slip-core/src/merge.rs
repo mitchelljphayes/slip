@@ -182,6 +182,21 @@ pub fn merge_config(server: &AppConfig, repo: &RepoConfig) -> Result<MergedConfi
             .collect()
     };
 
+    // ── Deploy hooks: repo provides pre_swap default if server didn't set one ─
+    if merged.deploy.pre_swap_hook().is_none()
+        && let Some(repo_hook) = repo
+            .deploy
+            .as_ref()
+            .and_then(|d| d.hooks.as_ref())
+            .and_then(|h| h.pre_swap.as_ref())
+    {
+        crate::config::validate_pre_swap_hook(repo_hook)
+            .map_err(|e| ConfigError::Merge(e.to_string()))?;
+        merged.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(repo_hook.clone()),
+        });
+    }
+
     // ── Needs: server config is the authoritative whole map ──────────────────
     // Like `env` under `slip apply` (full-replace), the server config's needs
     // map is authoritative in full. The repo's image-carried `[needs]` is a
@@ -272,6 +287,7 @@ mod tests {
                 strategy: "blue-green".to_string(),
                 drain_timeout: Duration::from_secs(30),
                 timeout: None,
+                hooks: None,
             },
             env: HashMap::new(),
             env_file: None,
@@ -933,5 +949,84 @@ mod tests {
         let merged = merge_config(&server, &repo).unwrap();
 
         assert!(merged.app.needs.is_empty());
+    }
+
+    // ── Deploy hooks merge ──────────────────────────────────────────────────
+
+    #[test]
+    fn merge_uses_repo_pre_swap_hook_when_server_none() {
+        let server = base_server_config();
+        let mut repo = minimal_repo_config("testapp");
+        let secrets = BTreeMap::from([(
+            "DATABASE_URL".to_string(),
+            "MIGRATION_DATABASE_URL".to_string(),
+        )]);
+        repo.deploy = Some(crate::repo_config::RepoDeployConfig {
+            hooks: Some(crate::config::DeployHooksConfig {
+                pre_swap: Some(crate::config::PreSwapHookConfig {
+                    command: vec!["node".to_string(), "migrate.mjs".to_string()],
+                    timeout: crate::config::DEFAULT_HOOK_TIMEOUT,
+                    env_from_secrets: secrets.clone(),
+                }),
+            }),
+            ..Default::default()
+        });
+
+        let merged = merge_config(&server, &repo).unwrap();
+        let hook = merged
+            .app
+            .deploy
+            .pre_swap_hook()
+            .expect("merged pre_swap hook");
+        assert_eq!(hook.command, vec!["node", "migrate.mjs"]);
+        assert_eq!(hook.timeout, crate::config::DEFAULT_HOOK_TIMEOUT);
+        assert_eq!(hook.env_from_secrets, secrets);
+    }
+
+    #[test]
+    fn merge_server_pre_swap_hook_wins_over_repo() {
+        let mut server = base_server_config();
+        server.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(crate::config::PreSwapHookConfig {
+                command: vec!["server-migrate".to_string()],
+                timeout: Duration::from_secs(90),
+                env_from_secrets: BTreeMap::new(),
+            }),
+        });
+
+        let mut repo = minimal_repo_config("testapp");
+        repo.deploy = Some(crate::repo_config::RepoDeployConfig {
+            hooks: Some(crate::config::DeployHooksConfig {
+                pre_swap: Some(crate::config::PreSwapHookConfig {
+                    command: vec!["repo-migrate".to_string()],
+                    timeout: Duration::from_secs(30),
+                    env_from_secrets: BTreeMap::new(),
+                }),
+            }),
+            ..Default::default()
+        });
+
+        let merged = merge_config(&server, &repo).unwrap();
+        let hook = merged.app.deploy.pre_swap_hook().unwrap();
+        assert_eq!(hook.command, vec!["server-migrate"]);
+        assert_eq!(hook.timeout, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn merge_rejects_invalid_repo_pre_swap_hook() {
+        let server = base_server_config();
+        let mut repo = minimal_repo_config("testapp");
+        repo.deploy = Some(crate::repo_config::RepoDeployConfig {
+            hooks: Some(crate::config::DeployHooksConfig {
+                pre_swap: Some(crate::config::PreSwapHookConfig {
+                    command: vec![],
+                    timeout: crate::config::DEFAULT_HOOK_TIMEOUT,
+                    env_from_secrets: BTreeMap::new(),
+                }),
+            }),
+            ..Default::default()
+        });
+
+        assert!(merge_config(&server, &repo).is_err());
     }
 }

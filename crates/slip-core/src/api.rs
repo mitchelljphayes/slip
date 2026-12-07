@@ -1107,6 +1107,11 @@ async fn handle_create_app(
         needs: req.needs,
     };
 
+    if let Some(hook) = app_config.deploy.pre_swap_hook() {
+        crate::config::validate_pre_swap_hook(hook)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
+
     let _bindings_lease = prepare_bindings(&state, &app_config).await?;
     persist_app(&state, &app_config).await?;
     state
@@ -1213,6 +1218,11 @@ async fn handle_update_app(
 
         updated
     };
+
+    if let Some(hook) = updated_config.deploy.pre_swap_hook() {
+        crate::config::validate_pre_swap_hook(hook)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    }
 
     let _bindings_lease = prepare_bindings(&state, &updated_config).await?;
     persist_app(&state, &updated_config).await?;
@@ -2108,6 +2118,7 @@ async fn handle_status(State(state): State<Arc<AppState>>) -> (StatusCode, Json<
                 crate::deploy::DeployStatus::Accepted => "accepted",
                 crate::deploy::DeployStatus::Pulling => "pulling",
                 crate::deploy::DeployStatus::Configuring => "configuring",
+                crate::deploy::DeployStatus::RunningHook => "running_hook",
                 crate::deploy::DeployStatus::Starting => "starting",
                 crate::deploy::DeployStatus::HealthChecking => "health_checking",
                 crate::deploy::DeployStatus::Switching => "switching",
@@ -2196,6 +2207,7 @@ async fn handle_status(State(state): State<Arc<AppState>>) -> (StatusCode, Json<
                     crate::deploy::DeployStatus::Accepted => "accepted",
                     crate::deploy::DeployStatus::Pulling => "pulling",
                     crate::deploy::DeployStatus::Configuring => "configuring",
+                    crate::deploy::DeployStatus::RunningHook => "running_hook",
                     crate::deploy::DeployStatus::Starting => "starting",
                     crate::deploy::DeployStatus::HealthChecking => "health_checking",
                     crate::deploy::DeployStatus::Switching => "switching",
@@ -2630,6 +2642,7 @@ async fn handle_app_status(
             crate::deploy::DeployStatus::Accepted => "accepted",
             crate::deploy::DeployStatus::Pulling => "pulling",
             crate::deploy::DeployStatus::Configuring => "configuring",
+            crate::deploy::DeployStatus::RunningHook => "running_hook",
             crate::deploy::DeployStatus::Starting => "starting",
             crate::deploy::DeployStatus::HealthChecking => "health_checking",
             crate::deploy::DeployStatus::Switching => "switching",
@@ -3225,6 +3238,7 @@ async fn handle_deploy_status(
         crate::deploy::DeployStatus::Accepted => "accepted",
         crate::deploy::DeployStatus::Pulling => "pulling",
         crate::deploy::DeployStatus::Configuring => "configuring",
+        crate::deploy::DeployStatus::RunningHook => "running_hook",
         crate::deploy::DeployStatus::Starting => "starting",
         crate::deploy::DeployStatus::HealthChecking => "health_checking",
         crate::deploy::DeployStatus::Switching => "switching",
@@ -8537,5 +8551,115 @@ path = {storage_path:?}
                 == Some("acme")
         });
         assert!(has_acme, "upsert should replace internal with ACME");
+    }
+
+    #[tokio::test]
+    async fn test_create_and_update_app_pre_swap_hook_round_trip() {
+        let state = create_test_state();
+        let router = build_router(state.clone());
+
+        // POST /v1/apps with valid pre_swap hook succeeds and returns string duration.
+        let create_body = serde_json::json!({
+            "name": "hookapp",
+            "image": "ghcr.io/org/hookapp",
+            "domain": "hookapp.example.com",
+            "port": 3000,
+            "deploy": {
+                "strategy": "blue-green",
+                "hooks": {
+                    "pre_swap": {
+                        "command": ["node", "server/migrate.mjs"],
+                        "timeout": "2m",
+                        "env_from_secrets": {
+                            "DATABASE_URL": "MIGRATION_DATABASE_URL"
+                        }
+                    }
+                }
+            }
+        });
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/apps")
+                    .header("Authorization", format!("Bearer {GLOBAL_SECRET}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(create_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            json["deploy"]["hooks"]["pre_swap"]["command"],
+            serde_json::json!(["node", "server/migrate.mjs"])
+        );
+        assert_eq!(json["deploy"]["hooks"]["pre_swap"]["timeout"], "120s");
+        assert_eq!(
+            json["deploy"]["hooks"]["pre_swap"]["env_from_secrets"]["DATABASE_URL"],
+            "MIGRATION_DATABASE_URL"
+        );
+
+        // PATCH /v1/apps/hookapp with invalid (empty) command returns 400.
+        let bad_patch = serde_json::json!({
+            "deploy": {
+                "hooks": {
+                    "pre_swap": {
+                        "command": []
+                    }
+                }
+            }
+        });
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/apps/hookapp")
+                    .header("Authorization", format!("Bearer {GLOBAL_SECRET}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(bad_patch.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // PATCH /v1/apps/hookapp with updated hook succeeds and persists.
+        let good_patch = serde_json::json!({
+            "deploy": {
+                "hooks": {
+                    "pre_swap": {
+                        "command": ["./migrate", "--up"],
+                        "timeout": "90s"
+                    }
+                }
+            }
+        });
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/v1/apps/hookapp")
+                    .header("Authorization", format!("Bearer {GLOBAL_SECRET}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(good_patch.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let updated: AppResponse = serde_json::from_slice(&bytes).unwrap();
+        let hook = updated.deploy.pre_swap_hook().expect("updated pre_swap");
+        assert_eq!(hook.command, vec!["./migrate", "--up"]);
+        assert_eq!(hook.timeout, std::time::Duration::from_secs(90));
     }
 }

@@ -77,6 +77,10 @@ pub enum ValidationError {
     /// or canonical/type mismatch). See `needs::NeedError` for the precise rule.
     #[error("needs binding error: {message}")]
     NeedsValidationError { message: String },
+
+    /// A `[deploy.hooks.*]` configuration is invalid.
+    #[error("deploy hook error: {message}")]
+    HookValidationError { message: String },
 }
 
 // ─── Validation Result ────────────────────────────────────────────────────────
@@ -195,6 +199,19 @@ pub fn validate_repo_config(config: &RepoConfig, base_dir: &Path) -> ValidationR
                 message: e.to_string(),
             }),
         }
+    }
+
+    // Validate deploy hooks (if configured).
+    if let Some(hook) = config
+        .deploy
+        .as_ref()
+        .and_then(|d| d.hooks.as_ref())
+        .and_then(|h| h.pre_swap.as_ref())
+        && let Err(e) = crate::config::validate_pre_swap_hook(hook)
+    {
+        result.add_error(ValidationError::HookValidationError {
+            message: e.to_string(),
+        });
     }
 
     // ── Health: warn on root-path readiness anti-pattern ──────────────────────
@@ -1601,5 +1618,83 @@ name = "myapp"
         assert!(result.is_valid(), "errors: {:?}", result.errors);
         let cfg = config.expect("config parsed");
         assert!(cfg.needs.is_empty());
+    }
+
+    #[test]
+    fn validate_pre_swap_hook_valid() {
+        let temp = TempDir::new().unwrap();
+        let toml = r#"
+[app]
+name = "myapp"
+
+[deploy.hooks.pre_swap]
+command = ["node", "server/migrate.mjs"]
+timeout = "2m"
+env_from_secrets = { DATABASE_URL = "MIGRATION_DATABASE_URL" }
+"#;
+        let (_cfg, result) = parse_and_validate(toml, temp.path(), false);
+        assert!(result.is_valid(), "errors: {:?}", result.errors);
+    }
+
+    #[test]
+    fn validate_pre_swap_hook_empty_command_errors() {
+        let temp = TempDir::new().unwrap();
+        let toml = r#"
+[app]
+name = "myapp"
+
+[deploy.hooks.pre_swap]
+command = []
+"#;
+        let (_cfg, result) = parse_and_validate(toml, temp.path(), false);
+        assert!(!result.is_valid());
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::HookValidationError { .. }))
+        );
+    }
+
+    #[test]
+    fn validate_pre_swap_hook_zero_timeout_errors() {
+        let temp = TempDir::new().unwrap();
+        let toml = r#"
+[app]
+name = "myapp"
+
+[deploy.hooks.pre_swap]
+command = ["./migrate"]
+timeout = "0s"
+"#;
+        let (_cfg, result) = parse_and_validate(toml, temp.path(), false);
+        assert!(!result.is_valid());
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::HookValidationError { .. }))
+        );
+    }
+
+    #[test]
+    fn validate_pre_swap_hook_invalid_env_key_errors() {
+        let temp = TempDir::new().unwrap();
+        let toml = r#"
+[app]
+name = "myapp"
+
+[deploy.hooks.pre_swap]
+command = ["./migrate"]
+env_from_secrets = { "1INVALID" = "MIGRATION_DATABASE_URL" }
+"#;
+        let (_cfg, result) = parse_and_validate(toml, temp.path(), false);
+        assert!(!result.is_valid());
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::HookValidationError { .. }))
+        );
     }
 }

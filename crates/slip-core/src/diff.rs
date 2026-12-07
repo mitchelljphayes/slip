@@ -56,6 +56,7 @@ struct PushableDeploy {
     strategy: Option<String>,
     drain_timeout_secs: Option<f64>,
     timeout_secs: Option<f64>,
+    hooks: Option<crate::config::DeployHooksConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,6 +114,12 @@ fn repo_pushable(cfg: &RepoConfig) -> Pushable {
                 .deploy
                 .as_ref()
                 .and_then(|d| d.timeout.map(|t| t.as_secs_f64())),
+            hooks: cfg
+                .deploy
+                .as_ref()
+                .and_then(|d| d.hooks.as_ref())
+                .filter(|h| h.pre_swap.is_some())
+                .cloned(),
         },
         env: cfg
             .env
@@ -180,6 +187,12 @@ fn server_pushable(resp: &AppResponse) -> Pushable {
             strategy: Some(resp.deploy.strategy.clone()),
             drain_timeout_secs: Some(resp.deploy.drain_timeout.as_secs_f64()),
             timeout_secs: resp.deploy.timeout.map(|t| t.as_secs_f64()),
+            hooks: resp
+                .deploy
+                .hooks
+                .as_ref()
+                .filter(|h| h.pre_swap.is_some())
+                .cloned(),
         },
         env: resp
             .env
@@ -271,6 +284,9 @@ fn normalize_server_to_repo(repo: &Pushable, server: &mut Pushable) {
     if repo.deploy.timeout_secs.is_none() {
         server.deploy.timeout_secs = None;
     }
+    // Deploy hooks: full-replace semantics (like env and needs). Removing
+    // [deploy.hooks.pre_swap] from slip.toml must surface as a diff and clear
+    // it on the server, never be hidden or silently wiped by an unrelated edit.
     // Needs: full-replace semantics, same as env. The repo's `[needs]` is the
     // desired state; the server's current needs are diffed against it directly.
     // An empty repo `[needs]` produces Remove ops for every server need: that
@@ -529,9 +545,11 @@ pub fn build_update_payload(repo: &RepoConfig) -> Value {
         payload["resources"] = r;
     }
 
-    // Deploy
+    // Deploy: always send explicit hooks (full-replace semantics) so removing
+    // [deploy.hooks.pre_swap] clears it on the server even when no other
+    // [deploy] fields remain in slip.toml.
+    let mut dep = serde_json::json!({});
     if let Some(ref d) = repo.deploy {
-        let mut dep = serde_json::json!({});
         if let Some(ref strategy) = d.strategy {
             dep["strategy"] = Value::String(strategy.clone());
         }
@@ -541,8 +559,17 @@ pub fn build_update_payload(repo: &RepoConfig) -> Value {
         if let Some(t) = d.timeout {
             dep["timeout"] = Value::String(format_duration(&t));
         }
-        payload["deploy"] = dep;
+        if let Some(ref hooks) = d.hooks
+            && hooks.pre_swap.is_some()
+        {
+            dep["hooks"] = serde_json::to_value(hooks).expect("DeployHooksConfig serializes");
+        } else {
+            dep["hooks"] = Value::Null;
+        }
+    } else {
+        dep["hooks"] = Value::Null;
     }
+    payload["deploy"] = dep;
 
     // Env (full replace)
     if !repo.env.is_empty() {
@@ -687,6 +714,11 @@ pub fn build_create_payload(repo: &RepoConfig) -> Result<Value, String> {
         }
         if let Some(t) = d.timeout {
             dep["timeout"] = Value::String(format_duration(&t));
+        }
+        if let Some(ref hooks) = d.hooks
+            && hooks.pre_swap.is_some()
+        {
+            dep["hooks"] = serde_json::to_value(hooks).expect("DeployHooksConfig serializes");
         }
         payload["deploy"] = dep;
     }
@@ -991,6 +1023,7 @@ mod tests {
                 strategy: Some("blue-green".to_string()),
                 drain_timeout: Some(std::time::Duration::from_secs(30)),
                 timeout: None,
+                hooks: None,
             });
         });
         let payload = build_update_payload(&repo);
@@ -1018,6 +1051,7 @@ mod tests {
                 strategy: Some("blue-green".to_string()),
                 drain_timeout: Some(std::time::Duration::from_secs(30)),
                 timeout: Some(std::time::Duration::from_secs(600)),
+                hooks: None,
             });
         });
 
@@ -1368,5 +1402,128 @@ mod tests {
         });
         let payload = build_create_payload(&repo).unwrap();
         assert_eq!(payload["needs"]["storage"]["type"], "s3");
+    }
+
+    // ── Pre-swap hook diff & payload round-trip ──────────────────────────────
+
+    #[test]
+    fn pre_swap_hook_diff_and_payload_round_trip() {
+        let env_from_secrets = BTreeMap::from([(
+            "DATABASE_URL".to_string(),
+            "MIGRATION_DATABASE_URL".to_string(),
+        )]);
+        let repo = make_repo(|r| {
+            r.app.image = Some("ghcr.io/org/app".to_string());
+            r.routing.domain = Some("app.example.com".to_string());
+            r.deploy = Some(crate::repo_config::RepoDeployConfig {
+                strategy: Some("blue-green".to_string()),
+                hooks: Some(crate::config::DeployHooksConfig {
+                    pre_swap: Some(crate::config::PreSwapHookConfig {
+                        command: vec!["node".to_string(), "server/migrate.mjs".to_string()],
+                        timeout: std::time::Duration::from_secs(120),
+                        env_from_secrets: env_from_secrets.clone(),
+                    }),
+                }),
+                ..Default::default()
+            });
+        });
+
+        let server_without = make_server(|s| {
+            s.image = "ghcr.io/org/app".to_string();
+            s.domain = "app.example.com".to_string();
+        });
+        let diff = compute_diff(&repo, &server_without).unwrap();
+        assert!(diff.changed, "adding pre_swap hook must produce a diff");
+
+        let update = build_update_payload(&repo);
+        assert_eq!(update["deploy"]["hooks"]["pre_swap"]["timeout"], "120s");
+        let parsed_update: crate::api::UpdateAppRequest =
+            serde_json::from_value(update).expect("UpdateAppRequest round-trip");
+        let parsed_deploy = parsed_update.deploy.expect("deploy present");
+        let hook = parsed_deploy.pre_swap_hook().expect("pre_swap present");
+        assert_eq!(hook.command, vec!["node", "server/migrate.mjs"]);
+        assert_eq!(hook.timeout, std::time::Duration::from_secs(120));
+        assert_eq!(hook.env_from_secrets, env_from_secrets);
+
+        let create = build_create_payload(&repo).expect("create payload");
+        assert_eq!(create["deploy"]["hooks"]["pre_swap"]["timeout"], "120s");
+        let parsed_create: crate::api::CreateAppRequest =
+            serde_json::from_value(create).expect("CreateAppRequest round-trip");
+        assert_eq!(
+            parsed_create.deploy.expect("deploy").pre_swap_hook(),
+            Some(hook)
+        );
+
+        let server_with = make_server(|s| {
+            s.image = "ghcr.io/org/app".to_string();
+            s.domain = "app.example.com".to_string();
+            s.deploy = parsed_deploy.clone();
+        });
+        let diff_after = compute_diff(&repo, &server_with).unwrap();
+        assert!(
+            !diff_after.changed,
+            "second apply must have no diff, ops: {:?}",
+            diff_after.ops
+        );
+    }
+
+    #[test]
+    fn pre_swap_hook_removal_diffs_and_clears_on_apply() {
+        let server_with_hook = make_server(|s| {
+            s.deploy.hooks = Some(crate::config::DeployHooksConfig {
+                pre_swap: Some(crate::config::PreSwapHookConfig {
+                    command: vec!["./migrate".to_string()],
+                    timeout: crate::config::DEFAULT_HOOK_TIMEOUT,
+                    env_from_secrets: BTreeMap::new(),
+                }),
+            });
+        });
+
+        // Repo with no [deploy] section at all must surface hook removal in diff
+        // and send hooks: null so PATCH clears it (never silently wiped).
+        let repo_no_deploy = make_repo(|_| {});
+        let diff = compute_diff(&repo_no_deploy, &server_with_hook).unwrap();
+        assert!(
+            diff.changed,
+            "server-only hook must surface as a diff when absent from slip.toml"
+        );
+        assert!(
+            diff.ops
+                .iter()
+                .any(|op| op.path().to_string().starts_with("/deploy/hooks")),
+            "expected diff under /deploy/hooks, got: {:?}",
+            diff.ops
+        );
+
+        let update = build_update_payload(&repo_no_deploy);
+        assert_eq!(update["deploy"]["hooks"], Value::Null);
+        let parsed: crate::api::UpdateAppRequest = serde_json::from_value(update).unwrap();
+        assert!(
+            parsed
+                .deploy
+                .expect("deploy present")
+                .pre_swap_hook()
+                .is_none()
+        );
+
+        // Repo with [deploy] but hooks removed also diffs and clears hooks.
+        let repo_deploy_without_hook = make_repo(|r| {
+            r.deploy = Some(crate::repo_config::RepoDeployConfig {
+                strategy: Some("blue-green".to_string()),
+                ..Default::default()
+            });
+        });
+        let diff2 = compute_diff(&repo_deploy_without_hook, &server_with_hook).unwrap();
+        assert!(diff2.changed);
+        let update2 = build_update_payload(&repo_deploy_without_hook);
+        assert_eq!(update2["deploy"]["hooks"], Value::Null);
+        let parsed2: crate::api::UpdateAppRequest = serde_json::from_value(update2).unwrap();
+        assert!(
+            parsed2
+                .deploy
+                .expect("deploy present")
+                .pre_swap_hook()
+                .is_none()
+        );
     }
 }

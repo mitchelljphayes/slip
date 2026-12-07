@@ -7,7 +7,7 @@ use bollard::Docker;
 use bollard::auth::DockerCredentials;
 use bollard::container::{
     Config, CreateContainerOptions, ListContainersOptions, LogOutput, LogsOptions,
-    RemoveContainerOptions, StartContainerOptions, StopContainerOptions,
+    RemoveContainerOptions, StartContainerOptions, StopContainerOptions, WaitContainerOptions,
 };
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::image::CreateImageOptions;
@@ -22,7 +22,8 @@ use tracing::{debug, info, warn};
 use crate::config::ResourceConfig;
 use crate::error::{DockerError, RuntimeError};
 use crate::runtime::{
-    ContainerInfo, LogStream, LogStreamItem, RegistryCredentials, RuntimeBackend,
+    ContainerInfo, LogStream, LogStreamItem, OneShotResult, OneShotSpec, RegistryCredentials,
+    RuntimeBackend,
 };
 
 /// A thin wrapper around [`bollard::Docker`] providing higher-level container
@@ -276,32 +277,7 @@ impl DockerClient {
     /// Stop (with a 10-second timeout) and remove a container by ID.
     pub async fn stop_and_remove(&self, container_id: &str) -> Result<(), DockerError> {
         info!(container_id, "stopping container");
-
-        match self
-            .docker
-            .stop_container(container_id, Some(StopContainerOptions { t: 10 }))
-            .await
-        {
-            Ok(()) => {}
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 304, ..
-            }) => {
-                // 304 Not Modified = already stopped, that's fine
-                warn!(container_id, "container was already stopped");
-            }
-            Err(e) => return Err(DockerError::Api(e)),
-        }
-
-        self.docker
-            .remove_container(
-                container_id,
-                Some(RemoveContainerOptions {
-                    force: false,
-                    ..Default::default()
-                }),
-            )
-            .await?;
-
+        stop_and_remove_bollard(&self.docker, container_id, false).await?;
         info!(container_id, "container removed");
         Ok(())
     }
@@ -804,6 +780,13 @@ impl RuntimeBackend for DockerClient {
             });
 
         Box::pin(stream)
+    }
+
+    fn run_oneshot<'a>(
+        &'a self,
+        spec: &'a OneShotSpec,
+    ) -> Pin<Box<dyn Future<Output = Result<OneShotResult, RuntimeError>> + Send + 'a>> {
+        Box::pin(async move { run_oneshot_bollard(&self.docker, "docker", spec).await })
     }
 
     // ── Service-safe operations (SLIP-106 Part 3) ───────────────────────────
@@ -1327,6 +1310,285 @@ impl RuntimeBackend for DockerClient {
     }
 }
 
+// ─── One-shot container runner (shared by Docker + Podman via Bollard) ────────
+
+/// Stop (10s grace period) and remove a container via Bollard.
+///
+/// When `force` is true (ephemeral hook cleanup), 404 responses on stop/remove
+/// are ignored and removal uses `force: true`.
+async fn stop_and_remove_bollard(
+    docker: &Docker,
+    container_id: &str,
+    force: bool,
+) -> Result<(), bollard::errors::Error> {
+    match docker
+        .stop_container(container_id, Some(StopContainerOptions { t: 10 }))
+        .await
+    {
+        Ok(()) => {}
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 304, ..
+        }) => {
+            warn!(container_id, "container was already stopped");
+        }
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) if force => {}
+        Err(e) => return Err(e),
+    }
+
+    match docker
+        .remove_container(
+            container_id,
+            Some(RemoveContainerOptions {
+                force,
+                ..Default::default()
+            }),
+        )
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) if force => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Build labels for an ephemeral one-shot hook container.
+///
+/// Uses `slip.hook_app` instead of `slip.app` so `list_by_label("slip.app", ..)`
+/// in status and log handlers never mistakes a running hook for the app container.
+fn oneshot_container_labels(spec: &OneShotSpec) -> HashMap<String, String> {
+    HashMap::from([
+        ("slip.managed".to_string(), "true".to_string()),
+        ("slip.hook_app".to_string(), spec.app_name.clone()),
+        ("slip.tag".to_string(), spec.tag.clone()),
+        ("slip.hook".to_string(), spec.hook_name.clone()),
+    ])
+}
+
+/// Keep the last `max_bytes` bytes of `bytes` as valid UTF-8, trimming whitespace.
+pub(crate) fn truncate_utf8_tail(bytes: &[u8], max_bytes: usize) -> String {
+    if max_bytes == 0 || bytes.is_empty() {
+        return String::new();
+    }
+    let slice = if bytes.len() <= max_bytes {
+        bytes
+    } else {
+        let mut start = bytes.len() - max_bytes;
+        // Advance past any UTF-8 continuation bytes so we do not split a code point.
+        while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+        &bytes[start..]
+    };
+    String::from_utf8_lossy(slice).trim().to_string()
+}
+
+/// Collect a bounded tail of combined stdout+stderr from an exited container.
+async fn collect_oneshot_output_tail(
+    docker: &Docker,
+    container_id: &str,
+    max_output_bytes: usize,
+) -> String {
+    if max_output_bytes == 0 {
+        return String::new();
+    }
+    let options = LogsOptions::<String> {
+        stdout: true,
+        stderr: true,
+        follow: false,
+        timestamps: false,
+        tail: "200".to_string(),
+        ..Default::default()
+    };
+    let read_fut = async {
+        let mut stream = docker.logs(container_id, Some(options));
+        let mut buf: Vec<u8> = Vec::new();
+        let cap = max_output_bytes.saturating_mul(2).max(max_output_bytes);
+        while let Some(item) = stream.next().await {
+            let Ok(log) = item else {
+                break;
+            };
+            let chunk: &[u8] = log.as_ref();
+            buf.extend_from_slice(chunk);
+            if buf.len() > cap {
+                let excess = buf.len() - max_output_bytes;
+                buf.drain(..excess);
+            }
+        }
+        truncate_utf8_tail(&buf, max_output_bytes)
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), read_fut)
+        .await
+        .unwrap_or_default()
+}
+
+/// Run a one-shot container via the Bollard Docker-compatible API.
+///
+/// Shared by `DockerClient` and `PodmanBackend`. Always stops and removes the
+/// container on success, failure, error, or timeout.
+pub(crate) async fn run_oneshot_bollard(
+    docker: &Docker,
+    backend_name: &str,
+    spec: &OneShotSpec,
+) -> Result<OneShotResult, RuntimeError> {
+    let safe_tag: String = spec
+        .tag
+        .chars()
+        .take(12)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let suffix = &ulid::Ulid::new().to_string()[..8];
+    let container_name = format!(
+        "slip-hook-{}-{}-{}-{}",
+        spec.app_name, spec.hook_name, safe_tag, suffix
+    );
+    let image_ref = format!("{}:{}", spec.image, spec.tag);
+
+    info!(
+        backend = backend_name,
+        container_name,
+        app = %spec.app_name,
+        hook = %spec.hook_name,
+        image = %image_ref,
+        "creating one-shot hook container"
+    );
+
+    let labels = oneshot_container_labels(spec);
+    let memory = parse_memory_limit(&spec.resources.memory);
+    let nano_cpus = parse_cpu_limit(&spec.resources.cpus);
+
+    let mounts: Option<Vec<Mount>> = if spec.volumes.is_empty() {
+        None
+    } else {
+        Some(
+            spec.volumes
+                .iter()
+                .map(|v| Mount {
+                    typ: Some(MountTypeEnum::BIND),
+                    source: Some(v.host_path.clone()),
+                    target: Some(v.mount_path.clone()),
+                    read_only: Some(v.read_only),
+                    bind_options: Some(MountBindOptions {
+                        propagation: Some(MountBindOptionsPropagationEnum::RPRIVATE),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    };
+
+    let host_config = HostConfig {
+        port_bindings: None,
+        network_mode: Some(spec.network.clone()),
+        memory,
+        nano_cpus,
+        mounts,
+        restart_policy: None,
+        ..Default::default()
+    };
+
+    let config: Config<String> = Config {
+        image: Some(image_ref),
+        cmd: Some(spec.command.clone()),
+        env: Some(spec.env_vars.clone()),
+        labels: Some(labels),
+        host_config: Some(host_config),
+        ..Default::default()
+    };
+
+    let create_opts = CreateContainerOptions {
+        name: container_name,
+        platform: None::<String>,
+    };
+
+    let response = docker
+        .create_container(Some(create_opts), config)
+        .await
+        .map_err(|e| RuntimeError::ContainerError(e.to_string()))?;
+    let container_id = response.id;
+
+    // Publish the container ID before starting so an outer deploy timeout can
+    // clean it up even if this future is cancelled mid-flight.
+    if let Some(ref slot) = spec.container_id_slot
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = Some(container_id.clone());
+    }
+
+    let clear_slot = || {
+        if let Some(ref slot) = spec.container_id_slot
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = None;
+        }
+    };
+
+    if let Err(e) = docker
+        .start_container(&container_id, None::<StartContainerOptions<String>>)
+        .await
+    {
+        if let Err(ce) = stop_and_remove_bollard(docker, &container_id, true).await {
+            warn!(backend = backend_name, container_id, error = %ce, "hook container cleanup failed");
+        }
+        clear_slot();
+        return Err(RuntimeError::ContainerError(e.to_string()));
+    }
+
+    let wait_fut = async {
+        let mut wait_stream = docker.wait_container(
+            &container_id,
+            Some(WaitContainerOptions {
+                condition: "not-running",
+            }),
+        );
+        match wait_stream.next().await {
+            Some(Ok(resp)) => Ok(resp.status_code),
+            Some(Err(bollard::errors::Error::DockerContainerWaitError { code, .. })) => Ok(code),
+            Some(Err(e)) => Err(RuntimeError::ContainerError(e.to_string())),
+            None => {
+                let inspect = docker
+                    .inspect_container(&container_id, None)
+                    .await
+                    .map_err(|e| RuntimeError::ContainerError(e.to_string()))?;
+                Ok(inspect.state.and_then(|s| s.exit_code).unwrap_or(-1))
+            }
+        }
+    };
+
+    let outcome = match tokio::time::timeout(spec.timeout, wait_fut).await {
+        Ok(Ok(0)) => Ok(OneShotResult::Succeeded),
+        Ok(Ok(exit_code)) => {
+            let output_tail =
+                collect_oneshot_output_tail(docker, &container_id, spec.max_output_bytes).await;
+            Ok(OneShotResult::Failed {
+                exit_code,
+                output_tail,
+            })
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_elapsed) => Ok(OneShotResult::TimedOut {
+            duration: spec.timeout,
+        }),
+    };
+
+    if let Err(ce) = stop_and_remove_bollard(docker, &container_id, true).await {
+        warn!(backend = backend_name, container_id, error = %ce, "hook container cleanup failed");
+    }
+    clear_slot();
+    outcome
+}
+
 // ─── Helper functions ─────────────────────────────────────────────────────────
 
 /// Split a `timestamps(true)` log line into `(parsed_timestamp, rest_of_line)`.
@@ -1586,5 +1848,48 @@ mod tests {
         let (ts, line) = parse_timestamped(raw);
         assert!(ts.is_none(), "no space separator -> no timestamp");
         assert_eq!(line, "2026-07-11T15:30:00Z");
+    }
+
+    #[test]
+    fn oneshot_labels_avoid_slip_app_collision() {
+        let spec = OneShotSpec {
+            app_name: "myapp".to_string(),
+            hook_name: "pre_swap".to_string(),
+            image: "ghcr.io/org/myapp".to_string(),
+            tag: "v1.0.0".to_string(),
+            command: vec!["./migrate".to_string()],
+            env_vars: vec![],
+            network: "slip".to_string(),
+            resources: ResourceConfig::default(),
+            volumes: vec![],
+            timeout: std::time::Duration::from_secs(60),
+            max_output_bytes: 4096,
+            container_id_slot: None,
+        };
+        let labels = oneshot_container_labels(&spec);
+        assert!(
+            !labels.contains_key("slip.app"),
+            "hook container must not carry slip.app label: {labels:?}"
+        );
+        assert_eq!(
+            labels.get("slip.hook_app").map(String::as_str),
+            Some("myapp")
+        );
+        assert_eq!(labels.get("slip.managed").map(String::as_str), Some("true"));
+        assert_eq!(
+            labels.get("slip.hook").map(String::as_str),
+            Some("pre_swap")
+        );
+        assert_eq!(labels.get("slip.tag").map(String::as_str), Some("v1.0.0"));
+    }
+
+    #[test]
+    fn truncate_utf8_tail_preserves_char_boundaries() {
+        assert_eq!(truncate_utf8_tail(b"hello world\n", 64), "hello world");
+        assert_eq!(truncate_utf8_tail(b"0123456789", 4), "6789");
+        // Multi-byte UTF-8 sequence ("é" is 2 bytes: 0xC3 0xA9).
+        let bytes = "abcédef".as_bytes();
+        let tail = truncate_utf8_tail(bytes, 4);
+        assert_eq!(tail, "def");
     }
 }
