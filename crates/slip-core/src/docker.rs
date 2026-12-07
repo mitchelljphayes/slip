@@ -1368,64 +1368,6 @@ fn oneshot_container_labels(spec: &OneShotSpec) -> HashMap<String, String> {
     ])
 }
 
-/// Keep the last `max_bytes` bytes of `bytes` as valid UTF-8, trimming whitespace.
-pub(crate) fn truncate_utf8_tail(bytes: &[u8], max_bytes: usize) -> String {
-    if max_bytes == 0 || bytes.is_empty() {
-        return String::new();
-    }
-    let slice = if bytes.len() <= max_bytes {
-        bytes
-    } else {
-        let mut start = bytes.len() - max_bytes;
-        // Advance past any UTF-8 continuation bytes so we do not split a code point.
-        while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
-            start += 1;
-        }
-        &bytes[start..]
-    };
-    String::from_utf8_lossy(slice).trim().to_string()
-}
-
-/// Collect a bounded tail of combined stdout+stderr from an exited container.
-async fn collect_oneshot_output_tail(
-    docker: &Docker,
-    container_id: &str,
-    max_output_bytes: usize,
-) -> String {
-    if max_output_bytes == 0 {
-        return String::new();
-    }
-    let options = LogsOptions::<String> {
-        stdout: true,
-        stderr: true,
-        follow: false,
-        timestamps: false,
-        tail: "200".to_string(),
-        ..Default::default()
-    };
-    let read_fut = async {
-        let mut stream = docker.logs(container_id, Some(options));
-        let mut buf: Vec<u8> = Vec::new();
-        let cap = max_output_bytes.saturating_mul(2).max(max_output_bytes);
-        while let Some(item) = stream.next().await {
-            let Ok(log) = item else {
-                break;
-            };
-            let chunk: &[u8] = log.as_ref();
-            buf.extend_from_slice(chunk);
-            if buf.len() > cap {
-                let excess = buf.len() - max_output_bytes;
-                buf.drain(..excess);
-            }
-        }
-        truncate_utf8_tail(&buf, max_output_bytes)
-    };
-
-    tokio::time::timeout(std::time::Duration::from_secs(5), read_fut)
-        .await
-        .unwrap_or_default()
-}
-
 /// Run a one-shot container via the Bollard Docker-compatible API.
 ///
 /// Shared by `DockerClient` and `PodmanBackend`. Always stops and removes the
@@ -1568,14 +1510,7 @@ pub(crate) async fn run_oneshot_bollard(
 
     let outcome = match tokio::time::timeout(spec.timeout, wait_fut).await {
         Ok(Ok(0)) => Ok(OneShotResult::Succeeded),
-        Ok(Ok(exit_code)) => {
-            let output_tail =
-                collect_oneshot_output_tail(docker, &container_id, spec.max_output_bytes).await;
-            Ok(OneShotResult::Failed {
-                exit_code,
-                output_tail,
-            })
-        }
+        Ok(Ok(exit_code)) => Ok(OneShotResult::Failed { exit_code }),
         Ok(Err(e)) => Err(e),
         Err(_elapsed) => Ok(OneShotResult::TimedOut {
             duration: spec.timeout,
@@ -1863,7 +1798,6 @@ mod tests {
             resources: ResourceConfig::default(),
             volumes: vec![],
             timeout: std::time::Duration::from_secs(60),
-            max_output_bytes: 4096,
             container_id_slot: None,
         };
         let labels = oneshot_container_labels(&spec);
@@ -1881,15 +1815,5 @@ mod tests {
             Some("pre_swap")
         );
         assert_eq!(labels.get("slip.tag").map(String::as_str), Some("v1.0.0"));
-    }
-
-    #[test]
-    fn truncate_utf8_tail_preserves_char_boundaries() {
-        assert_eq!(truncate_utf8_tail(b"hello world\n", 64), "hello world");
-        assert_eq!(truncate_utf8_tail(b"0123456789", 4), "6789");
-        // Multi-byte UTF-8 sequence ("é" is 2 bytes: 0xC3 0xA9).
-        let bytes = "abcédef".as_bytes();
-        let tail = truncate_utf8_tail(bytes, 4);
-        assert_eq!(tail, "def");
     }
 }

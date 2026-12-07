@@ -537,8 +537,8 @@ pub trait RuntimeBackend: Send + Sync {
     /// Return the runtime name ("docker" or "podman").
     fn name(&self) -> &str;
 
-    /// Default maximum output tail captured from a failed one-shot hook container (4 KiB).
-    /// See [`OneShotSpec::max_output_bytes`].
+    /// Run an ephemeral one-shot container (e.g. a pre-swap deploy hook) to
+    /// completion or timeout, always cleaning up the container afterward.
     fn run_oneshot<'a>(
         &'a self,
         _spec: &'a OneShotSpec,
@@ -669,9 +669,6 @@ impl std::fmt::Debug for RegistryCredentials {
     }
 }
 
-/// Default cap for combined stdout+stderr captured from a failed one-shot hook (4 KiB).
-pub const DEFAULT_HOOK_MAX_OUTPUT_BYTES: usize = 4096;
-
 /// Specification for a one-shot ephemeral container (e.g. a pre-swap deploy hook).
 #[derive(Debug, Clone)]
 pub struct OneShotSpec {
@@ -695,8 +692,6 @@ pub struct OneShotSpec {
     pub volumes: Vec<MergedVolume>,
     /// Maximum runtime before the container is stopped and removed.
     pub timeout: Duration,
-    /// Maximum bytes of combined stdout+stderr tail to capture on non-zero exit.
-    pub max_output_bytes: usize,
     /// Optional slot populated with the container ID immediately after creation
     /// and cleared once removed, so an outer deploy timeout can clean up the
     /// container if the future is dropped mid-flight.
@@ -704,12 +699,15 @@ pub struct OneShotSpec {
 }
 
 /// Outcome of a one-shot container execution.
+///
+/// Raw stdout/stderr is deliberately never captured or returned so hook
+/// credentials cannot leak into deploy status, SQLite history, or daemon logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OneShotResult {
     /// Container exited with status code 0.
     Succeeded,
-    /// Container exited with a non-zero status code and a bounded stdout+stderr tail.
-    Failed { exit_code: i64, output_tail: String },
+    /// Container exited with a non-zero status code.
+    Failed { exit_code: i64 },
     /// Container exceeded `spec.timeout` and was stopped and removed.
     TimedOut { duration: Duration },
 }

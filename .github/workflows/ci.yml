@@ -140,6 +140,37 @@ jobs:
         env:
           SLIP_SECRET: test-secret
 
+  oneshot-docker:
+    name: One-Shot Hook Tests (Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: cargo --version && rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - name: Pull test image
+        run: docker pull docker.io/library/alpine:latest
+      - name: Run Docker one-shot hook tests
+        run: |
+          set -o pipefail
+          EXIT_CODE=0
+          RUST_BACKTRACE=1 cargo test -p slip-core --test oneshot_docker -- --ignored --test-threads=1 \
+            2>&1 | tee /tmp/oneshot-docker.log || EXIT_CODE=$?
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "ERROR: Docker one-shot tests exited $EXIT_CODE - see output above"
+            exit "$EXIT_CODE"
+          fi
+          PASSED=$(grep -oP 'test result: ok\. \K\d+' /tmp/oneshot-docker.log | tail -1 || true)
+          if [ -z "$PASSED" ] || [ "$PASSED" -eq 0 ]; then
+            echo "ERROR: 0 Docker one-shot tests passed"
+            exit 1
+          fi
+          echo "Docker one-shot tests passed: $PASSED"
+      - name: Cleanup
+        if: always()
+        run: docker rm -f $(docker ps -a --filter "label=slip.managed=true" -q) 2>/dev/null || true
+
   service-security:
     name: Service Security Tests (Linux root)
     runs-on: ubuntu-latest

@@ -15,7 +15,7 @@ use crate::config::{AppConfig, SlipConfig};
 use crate::db::Db;
 use crate::error::HealthError;
 use crate::health::HealthCheck;
-use crate::runtime::{DEFAULT_HOOK_MAX_OUTPUT_BYTES, OneShotResult, OneShotSpec, RuntimeBackend};
+use crate::runtime::{OneShotResult, OneShotSpec, RuntimeBackend};
 use crate::state;
 
 /// Format a [`HealthError`] into a SLIP-91 terminal-tagged reason string.
@@ -850,7 +850,6 @@ async fn run_pre_swap_hook(
         resources: effective_config.resources.clone(),
         volumes: hook_volumes,
         timeout: hook.timeout,
-        max_output_bytes: DEFAULT_HOOK_MAX_OUTPUT_BYTES,
         container_id_slot: Some(shared.active_hook_container.clone()),
     };
 
@@ -863,15 +862,13 @@ async fn run_pre_swap_hook(
             );
             true
         }
-        Ok(OneShotResult::Failed {
-            exit_code,
-            output_tail,
-        }) => {
-            let reason = if output_tail.is_empty() {
-                format!("[hook_failed] pre_swap hook exited with code {exit_code}")
-            } else {
-                format!("[hook_failed] pre_swap hook exited with code {exit_code}: {output_tail}")
-            };
+        Ok(OneShotResult::Failed { exit_code }) => {
+            // Omit raw container output so migration tools printing connection
+            // strings or passwords cannot leak credentials into status, DB, or logs.
+            let reason = format!(
+                "[hook_failed] pre_swap hook exited with code {exit_code} \
+                 (hook output is omitted to prevent credential exposure)"
+            );
             ctx.fail(&reason);
             record_deploy(shared, ctx);
             set_app_failed(shared.app_states, app_name);
@@ -5422,17 +5419,13 @@ container = "web"
             .set("testapp", "MIGRATION_DATABASE_URL", "postgres://mig@pg/db")
             .unwrap();
         let mut docker = MockDocker::new();
-        docker.oneshot_result = Ok(OneShotResult::Failed {
-            exit_code: 2,
-            output_tail: "relation users already exists".to_string(),
-        });
+        docker.oneshot_result = Ok(OneShotResult::Failed { exit_code: 2 });
         let ctx = h_fail.run(&docker, test_deploy_ctx()).await;
         assert_eq!(ctx.status, DeployStatus::Failed);
         let err = ctx.error.as_deref().unwrap_or("");
         assert!(
-            err.starts_with("[hook_failed]")
-                && err.contains("code 2")
-                && err.contains("relation users already exists")
+            err.starts_with("[hook_failed]") && err.contains("code 2"),
+            "unexpected hook failure error: {err}"
         );
         assert!(
             !docker
@@ -5490,10 +5483,7 @@ container = "web"
         // Failing hook leaves the old container untouched (zero downtime).
         let h_fail = HookHarness::new(app, Some(running_old_state()));
         let mut docker = MockDocker::new();
-        docker.oneshot_result = Ok(OneShotResult::Failed {
-            exit_code: 1,
-            output_tail: "migration error".to_string(),
-        });
+        docker.oneshot_result = Ok(OneShotResult::Failed { exit_code: 1 });
         let ctx = h_fail.run(&docker, test_deploy_ctx()).await;
         assert_eq!(ctx.status, DeployStatus::Failed);
         let log = docker.call_log();
@@ -5546,10 +5536,7 @@ spec:
 
         let mut docker_fail =
             MockDocker::with_pod_support(slip_toml.to_vec(), pod_yaml.to_vec(), 40001);
-        docker_fail.oneshot_result = Ok(OneShotResult::Failed {
-            exit_code: 1,
-            output_tail: "pod migration failed".to_string(),
-        });
+        docker_fail.oneshot_result = Ok(OneShotResult::Failed { exit_code: 1 });
         let ctx = h.run(&docker_fail, test_deploy_ctx()).await;
         assert_eq!(ctx.status, DeployStatus::Failed);
         assert!(
@@ -5657,5 +5644,130 @@ spec:
                 .starts_with("[hook_timeout]")
         );
         assert_eq!(stop_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_failed_hook_never_leaks_secret_to_status_db_or_logs() {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct LogCapture(Arc<Mutex<Vec<String>>>);
+        struct Visitor(String);
+        impl tracing::field::Visit for Visitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={:?} ", field.name(), value);
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={} ", field.name(), value);
+            }
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCapture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut v = Visitor(String::new());
+                event.record(&mut v);
+                self.0.lock().unwrap().push(v.0);
+            }
+        }
+
+        const SENTINEL: &str = "SENTINEL_HOOK_SECRET_DO_NOT_LEAK";
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app_config();
+        app.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(hook_cfg(
+                &["sh", "-c", "echo \"$DATABASE_URL\"; exit 42"],
+                Duration::from_secs(60),
+                &[("DATABASE_URL", "MIGRATION_DATABASE_URL")],
+            )),
+        });
+
+        let secrets = crate::secrets::SecretsStore::new(tmp.path().join("secrets")).unwrap();
+        secrets
+            .set(
+                "testapp",
+                "MIGRATION_DATABASE_URL",
+                &format!("postgres://migrator:{SENTINEL}@pg/app"),
+            )
+            .unwrap();
+
+        let mut mock = MockDocker::new();
+        mock.oneshot_result = Ok(OneShotResult::Failed { exit_code: 42 });
+        let recorded_specs = mock.recorded_oneshot_specs.clone();
+
+        let state = Arc::new(AppState {
+            config: test_slip_config(tmp.path().to_path_buf()),
+            apps: Arc::new(RwLock::new(HashMap::from([("testapp".to_string(), app)]))),
+            config_dir: tmp.path().to_path_buf(),
+            deploy_locks: DashMap::new(),
+            runtime: Arc::new(mock),
+            caddy: crate::caddy::CaddyClient::new("http://127.0.0.1:1".to_string()),
+            health: crate::health::HealthChecker::new(),
+            app_states: RwLock::new(HashMap::new()),
+            deploys: DashMap::new(),
+            db: Db::open_in_memory().unwrap(),
+            started_at: Utc::now(),
+            preview_states: Arc::new(DashMap::new()),
+            preview_locks: DashMap::new(),
+            renew_locks: DashMap::new(),
+            secrets_store: secrets,
+            services: None,
+        });
+
+        let captured_logs = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(LogCapture(captured_logs.clone()));
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        tracing::callsite::rebuild_interest_cache();
+        let ctx = test_deploy_ctx();
+        let deploy_id = ctx.id.clone();
+
+        execute_deploy(state.clone(), ctx)
+            .with_subscriber(dispatch.clone())
+            .await;
+
+        // Confirm the secret actually reached the hook container env.
+        let specs = recorded_specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].env_vars.iter().any(|e| e.contains(SENTINEL)));
+
+        // Live deploy status must carry an actionable reason and no sentinel.
+        let live = state.deploys.get("testapp").expect("live deploy recorded");
+        assert_eq!(live.status, DeployStatus::Failed);
+        let err = live.error.as_deref().unwrap_or("");
+        assert!(err.starts_with("[hook_failed]"), "got: {err}");
+        assert!(err.contains("code 42"), "got: {err}");
+        assert!(
+            !err.contains(SENTINEL),
+            "sentinel leaked into status: {err}"
+        );
+
+        // Persisted SQLite deploy history must not contain the sentinel.
+        let stored = state
+            .db
+            .get_deploy(&deploy_id)
+            .expect("db query")
+            .expect("deploy persisted");
+        let stored_err = stored.error.as_deref().unwrap_or("");
+        assert!(stored_err.starts_with("[hook_failed]"), "got: {stored_err}");
+        assert!(
+            !stored_err.contains(SENTINEL),
+            "sentinel leaked into sqlite: {stored_err}"
+        );
+
+        // Captured tracing logs must not contain the sentinel.
+        let logs = captured_logs.lock().unwrap().join("\n");
+        assert!(
+            logs.contains("[hook_failed]"),
+            "expected deploy failure event in captured logs: {logs}"
+        );
+        assert!(
+            !logs.contains(SENTINEL),
+            "sentinel leaked into logs: {logs}"
+        );
     }
 }

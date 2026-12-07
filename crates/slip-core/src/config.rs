@@ -1541,6 +1541,63 @@ pub fn delete_app_config(config_dir: &Path, name: &str) -> Result<(), ConfigErro
     }
 }
 
+/// Deserialize an explicitly-present JSON field into `Some(Option<T>)`, so
+/// absent keys default to `None` (preserve existing) and explicit `null` maps
+/// to `Some(None)` (clear).
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Duration-string variant of [`deserialize_double_option`].
+fn deserialize_double_option_duration<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Duration>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    duration_serde_option::deserialize(deserializer).map(Some)
+}
+
+/// Partial patch for `[deploy]` on `PATCH /v1/apps/{name}`.
+///
+/// Omitted fields preserve the server's existing values instead of resetting
+/// them to defaults. For `timeout` and `hooks`, an explicit JSON `null` clears
+/// the field (`Some(None)`), while omitting the key leaves it untouched (`None`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeployUpdate {
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default, with = "duration_serde_option")]
+    pub drain_timeout: Option<Duration>,
+    #[serde(default, deserialize_with = "deserialize_double_option_duration")]
+    pub timeout: Option<Option<Duration>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub hooks: Option<Option<DeployHooksConfig>>,
+}
+
+impl DeployUpdate {
+    /// Merge present fields onto an existing [`DeployConfig`], leaving omitted
+    /// siblings intact.
+    pub fn apply_to(self, target: &mut DeployConfig) {
+        if let Some(strategy) = self.strategy {
+            target.strategy = strategy;
+        }
+        if let Some(drain_timeout) = self.drain_timeout {
+            target.drain_timeout = drain_timeout;
+        }
+        if let Some(timeout) = self.timeout {
+            target.timeout = timeout;
+        }
+        if let Some(hooks) = self.hooks {
+            target.hooks = hooks;
+        }
+    }
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

@@ -2270,3 +2270,419 @@ fn test_truncate_at_char_boundary() {
     let result = truncate_at_char_boundary("héllo world", 2);
     assert_eq!(result, "h...[truncated]");
 }
+
+// ---------------------------------------------------------------------------
+// Pre-swap one-shot hook contract tests (rootful Podman)
+// ---------------------------------------------------------------------------
+
+const HOOK_TEST_IMAGE: &str = "docker.io/library/alpine";
+const HOOK_TEST_TAG: &str = "latest";
+const HOOK_TEST_AUTH_SECRET: &str = "podman-hook-contract-secret";
+
+struct HookLogCaptureLayer(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+struct HookLogVisitor(String);
+
+impl tracing::field::Visit for HookLogVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self.0, "{}={:?} ", field.name(), value);
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write;
+        let _ = write!(self.0, "{}={} ", field.name(), value);
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for HookLogCaptureLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut visitor = HookLogVisitor(String::new());
+        event.record(&mut visitor);
+        self.0.lock().unwrap().push(visitor.0);
+    }
+}
+
+fn build_podman_hook_deploy_state(
+    tmp: &tempfile::TempDir,
+    runtime: std::sync::Arc<dyn RuntimeBackend>,
+    app_name: &str,
+    hook: slip_core::PreSwapHookConfig,
+    deploy_timeout: std::time::Duration,
+) -> std::sync::Arc<slip_core::AppState> {
+    let config = slip_core::SlipConfig {
+        server: slip_core::ServerConfig::default(),
+        auth: slip_core::AuthConfig {
+            secret: HOOK_TEST_AUTH_SECRET.to_string(),
+        },
+        caddy: slip_core::CaddyConfig::default(),
+        runtime: slip_core::RuntimeConfig::default(),
+        registries: Default::default(),
+        deploy: Some(slip_core::ServerDeployConfig {
+            timeout: deploy_timeout,
+            preview_timeout: deploy_timeout,
+            domain: None,
+            tls: slip_core::TlsStrategy::Acme,
+        }),
+        preview: None,
+        storage: slip_core::StorageConfig {
+            path: tmp.path().to_path_buf(),
+        },
+    };
+
+    let app_config = slip_core::AppConfig {
+        app: slip_core::AppInfo {
+            name: app_name.to_string(),
+            image: HOOK_TEST_IMAGE.to_string(),
+            secret: None,
+        },
+        routing: slip_core::RoutingConfig {
+            domain: Some(format!("{app_name}.example.test")),
+            port: Some(8080),
+            routes: vec![],
+            tls: None,
+        },
+        health: slip_core::HealthConfig::default(),
+        deploy: slip_core::DeployConfig {
+            strategy: "blue-green".to_string(),
+            drain_timeout: std::time::Duration::from_secs(1),
+            timeout: Some(deploy_timeout),
+            hooks: Some(slip_core::DeployHooksConfig {
+                pre_swap: Some(hook),
+            }),
+        },
+        env: std::collections::HashMap::new(),
+        env_file: None,
+        resources: slip_core::ResourceConfig::default(),
+        network: slip_core::NetworkConfig {
+            name: "slip".to_string(),
+        },
+        preview: None,
+        volumes: vec![],
+        needs: std::collections::BTreeMap::new(),
+    };
+
+    let secrets_store =
+        slip_core::SecretsStore::new(tmp.path().join("secrets")).expect("secrets store");
+
+    std::sync::Arc::new(slip_core::AppState {
+        config,
+        apps: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::from([
+            (app_name.to_string(), app_config),
+        ]))),
+        config_dir: tmp.path().to_path_buf(),
+        deploy_locks: dashmap::DashMap::new(),
+        runtime,
+        caddy: slip_core::CaddyClient::new("http://127.0.0.1:1".to_string()),
+        health: slip_core::HealthChecker::new(),
+        app_states: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+        deploys: dashmap::DashMap::new(),
+        db: slip_core::Db::open_in_memory().expect("in-memory db"),
+        started_at: chrono::Utc::now(),
+        preview_states: std::sync::Arc::new(dashmap::DashMap::new()),
+        preview_locks: dashmap::DashMap::new(),
+        renew_locks: dashmap::DashMap::new(),
+        secrets_store,
+        services: None,
+    })
+}
+
+fn assert_no_podman_hook_containers(app_name: &str) {
+    let output = std::process::Command::new("podman")
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            &format!("label=slip.hook_app={app_name}"),
+            "-q",
+        ])
+        .output()
+        .expect("podman ps -a");
+    assert!(
+        output.status.success(),
+        "podman ps -a failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ids = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        ids.trim().is_empty(),
+        "hook container remained in podman after cleanup: {ids}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires rootful Podman + Linux (CI-only)"]
+async fn contract_podman_oneshot_hook_success_and_cleanup() {
+    let backend = rootful_podman_available()
+        .await
+        .expect("rootful Podman required");
+    backend.ensure_network("slip").await.expect("network");
+    backend
+        .pull_image(HOOK_TEST_IMAGE, HOOK_TEST_TAG, None)
+        .await
+        .expect("pull alpine");
+
+    let app = format!(
+        "hook-ok-{}",
+        ulid::Ulid::new().to_string()[..8].to_lowercase()
+    );
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let spec = slip_core::OneShotSpec {
+        app_name: app.clone(),
+        hook_name: "pre_swap".to_string(),
+        image: HOOK_TEST_IMAGE.to_string(),
+        tag: HOOK_TEST_TAG.to_string(),
+        command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "test \"$DATABASE_URL\" = \"postgres://mig@db/app\"".to_string(),
+        ],
+        env_vars: vec!["DATABASE_URL=postgres://mig@db/app".to_string()],
+        network: "slip".to_string(),
+        resources: slip_core::ResourceConfig::default(),
+        volumes: vec![],
+        timeout: std::time::Duration::from_secs(30),
+        container_id_slot: Some(slot.clone()),
+    };
+
+    let result = backend.run_oneshot(&spec).await.expect("run_oneshot");
+    assert_eq!(result, slip_core::OneShotResult::Succeeded);
+    assert!(slot.lock().unwrap().is_none());
+
+    let remaining = backend.list_by_label("slip.hook_app", &app).await.unwrap();
+    assert!(remaining.is_empty(), "leftover containers: {remaining:?}");
+    let app_labeled = backend.list_by_label("slip.app", &app).await.unwrap();
+    assert!(app_labeled.is_empty());
+    assert_no_podman_hook_containers(&app);
+}
+
+#[tokio::test]
+#[ignore = "requires rootful Podman + Linux (CI-only)"]
+async fn contract_podman_oneshot_hook_failure_omits_secret_and_cleans_up() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    const SENTINEL: &str = "SENTINEL_HOOK_SECRET_DO_NOT_LEAK";
+
+    let backend = std::sync::Arc::new(
+        rootful_podman_available()
+            .await
+            .expect("rootful Podman required"),
+    );
+    backend.ensure_network("slip").await.expect("network");
+    backend
+        .pull_image(HOOK_TEST_IMAGE, HOOK_TEST_TAG, None)
+        .await
+        .expect("pull alpine");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let app = format!(
+        "hook-fail-{}",
+        ulid::Ulid::new().to_string()[..8].to_lowercase()
+    );
+    let hook = slip_core::PreSwapHookConfig {
+        command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf '%s\\n' \"$DATABASE_URL\"; printf '%s\\n' \"$DATABASE_URL\" >&2; exit 42"
+                .to_string(),
+        ],
+        timeout: std::time::Duration::from_secs(30),
+        env_from_secrets: std::collections::BTreeMap::from([(
+            "DATABASE_URL".to_string(),
+            "MIGRATION_DATABASE_URL".to_string(),
+        )]),
+    };
+
+    let state = build_podman_hook_deploy_state(
+        &tmp,
+        backend.clone(),
+        &app,
+        hook,
+        std::time::Duration::from_secs(60),
+    );
+    state
+        .secrets_store
+        .set(
+            &app,
+            "MIGRATION_DATABASE_URL",
+            &format!("postgres://migrator:{SENTINEL}@pg/app"),
+        )
+        .unwrap();
+
+    let captured_logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber =
+        tracing_subscriber::registry().with(HookLogCaptureLayer(captured_logs.clone()));
+    let dispatch = tracing::Dispatch::new(subscriber);
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    tracing::callsite::rebuild_interest_cache();
+    let deploy_id = format!("dpl_{}", ulid::Ulid::new());
+    let ctx = slip_core::DeployContext::new(
+        deploy_id.clone(),
+        app.clone(),
+        HOOK_TEST_IMAGE.to_string(),
+        HOOK_TEST_TAG.to_string(),
+        slip_core::TriggerSource::Cli,
+    );
+
+    slip_core::execute_deploy(state.clone(), ctx)
+        .with_subscriber(dispatch.clone())
+        .await;
+
+    let live = state.deploys.get(&app).expect("deploy recorded");
+    assert_eq!(live.status, slip_core::DeployStatus::Failed);
+    let err = live.error.as_deref().unwrap_or("");
+    assert!(err.starts_with("[hook_failed]"), "got: {err}");
+    assert!(err.contains("code 42"), "got: {err}");
+    assert!(
+        !err.contains(SENTINEL),
+        "sentinel leaked into status: {err}"
+    );
+
+    let router = build_router(state.clone());
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/deploys/{deploy_id}"))
+                .header("Authorization", format!("Bearer {HOOK_TEST_AUTH_SECRET}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(body_text.contains("[hook_failed]"), "body: {body_text}");
+    assert!(
+        !body_text.contains(SENTINEL),
+        "sentinel leaked into HTTP status: {body_text}"
+    );
+
+    let stored = state
+        .db
+        .get_deploy(&deploy_id)
+        .expect("db query")
+        .expect("deploy persisted");
+    let stored_err = stored.error.as_deref().unwrap_or("");
+    assert!(
+        !stored_err.contains(SENTINEL),
+        "sentinel leaked into sqlite: {stored_err}"
+    );
+
+    let logs = captured_logs.lock().unwrap().join("\n");
+    assert!(logs.contains("[hook_failed]"), "logs: {logs}");
+    assert!(
+        !logs.contains(SENTINEL),
+        "sentinel leaked into logs: {logs}"
+    );
+
+    let remaining = backend.list_by_label("slip.hook_app", &app).await.unwrap();
+    assert!(remaining.is_empty(), "leftover containers: {remaining:?}");
+    assert_no_podman_hook_containers(&app);
+}
+
+#[tokio::test]
+#[ignore = "requires rootful Podman + Linux (CI-only)"]
+async fn contract_podman_oneshot_hook_timeout_and_outer_cancel_cleanup() {
+    let backend = std::sync::Arc::new(
+        rootful_podman_available()
+            .await
+            .expect("rootful Podman required"),
+    );
+    backend.ensure_network("slip").await.expect("network");
+    backend
+        .pull_image(HOOK_TEST_IMAGE, HOOK_TEST_TAG, None)
+        .await
+        .expect("pre-pull alpine");
+
+    // 1. Direct hook timeout stops and removes the container.
+    let timeout_app = format!(
+        "hook-to-{}",
+        ulid::Ulid::new().to_string()[..8].to_lowercase()
+    );
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let spec = slip_core::OneShotSpec {
+        app_name: timeout_app.clone(),
+        hook_name: "pre_swap".to_string(),
+        image: HOOK_TEST_IMAGE.to_string(),
+        tag: HOOK_TEST_TAG.to_string(),
+        command: vec!["sleep".to_string(), "60".to_string()],
+        env_vars: vec![],
+        network: "slip".to_string(),
+        resources: slip_core::ResourceConfig::default(),
+        volumes: vec![],
+        timeout: std::time::Duration::from_millis(600),
+        container_id_slot: Some(slot.clone()),
+    };
+
+    let result = backend.run_oneshot(&spec).await.expect("run_oneshot");
+    assert_eq!(
+        result,
+        slip_core::OneShotResult::TimedOut {
+            duration: std::time::Duration::from_millis(600)
+        }
+    );
+    assert!(slot.lock().unwrap().is_none());
+    assert!(
+        backend
+            .list_by_label("slip.hook_app", &timeout_app)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_no_podman_hook_containers(&timeout_app);
+
+    // 2. Outer deploy timeout cancels an active hook and removes its container.
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel_app = format!(
+        "hook-cancel-{}",
+        ulid::Ulid::new().to_string()[..8].to_lowercase()
+    );
+    let hook = slip_core::PreSwapHookConfig {
+        command: vec!["sleep".to_string(), "120".to_string()],
+        timeout: std::time::Duration::from_secs(60),
+        env_from_secrets: std::collections::BTreeMap::new(),
+    };
+    let state = build_podman_hook_deploy_state(
+        &tmp,
+        backend.clone(),
+        &cancel_app,
+        hook,
+        std::time::Duration::from_secs(6),
+    );
+    let ctx = slip_core::DeployContext::new(
+        format!("dpl_{}", ulid::Ulid::new()),
+        cancel_app.clone(),
+        HOOK_TEST_IMAGE.to_string(),
+        HOOK_TEST_TAG.to_string(),
+        slip_core::TriggerSource::Cli,
+    );
+
+    slip_core::execute_deploy(state.clone(), ctx).await;
+
+    let recorded = state.deploys.get(&cancel_app).expect("deploy recorded");
+    assert_eq!(recorded.status, slip_core::DeployStatus::Failed);
+    let err = recorded.error.as_deref().unwrap_or("");
+    assert!(err.starts_with("[hook_timeout]"), "got: {err}");
+
+    let remaining = backend
+        .list_by_label("slip.hook_app", &cancel_app)
+        .await
+        .unwrap();
+    assert!(
+        remaining.is_empty(),
+        "cancelled hook container must not keep running after deploy failure: {remaining:?}"
+    );
+    assert_no_podman_hook_containers(&cancel_app);
+}

@@ -3825,7 +3825,9 @@ mod tests {
             output::TIMEOUT
         );
         assert_eq!(
-            deploy_failure_exit_code("[hook_failed] pre_swap hook exited with code 1: boom"),
+            deploy_failure_exit_code(
+                "[hook_failed] pre_swap hook exited with code 1 (hook output is omitted to prevent credential exposure)"
+            ),
             output::DEPLOY_FAILED
         );
         assert_eq!(

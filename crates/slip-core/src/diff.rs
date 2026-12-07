@@ -1064,8 +1064,14 @@ mod tests {
         let parsed: crate::api::UpdateAppRequest = serde_json::from_value(update)
             .expect("update payload must deserialize into UpdateAppRequest");
         let deploy = parsed.deploy.expect("deploy present");
-        assert_eq!(deploy.drain_timeout, std::time::Duration::from_secs(30));
-        assert_eq!(deploy.timeout, Some(std::time::Duration::from_secs(600)));
+        assert_eq!(
+            deploy.drain_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            deploy.timeout,
+            Some(Some(std::time::Duration::from_secs(600)))
+        );
         let health = parsed.health.expect("health present");
         assert_eq!(health.interval, std::time::Duration::from_secs(2));
         assert_eq!(health.start_period, std::time::Duration::from_millis(1500));
@@ -1439,8 +1445,12 @@ mod tests {
         assert_eq!(update["deploy"]["hooks"]["pre_swap"]["timeout"], "120s");
         let parsed_update: crate::api::UpdateAppRequest =
             serde_json::from_value(update).expect("UpdateAppRequest round-trip");
-        let parsed_deploy = parsed_update.deploy.expect("deploy present");
-        let hook = parsed_deploy.pre_swap_hook().expect("pre_swap present");
+        let mut applied_deploy = DeployConfig::default();
+        parsed_update
+            .deploy
+            .expect("deploy present")
+            .apply_to(&mut applied_deploy);
+        let hook = applied_deploy.pre_swap_hook().expect("pre_swap present");
         assert_eq!(hook.command, vec!["node", "server/migrate.mjs"]);
         assert_eq!(hook.timeout, std::time::Duration::from_secs(120));
         assert_eq!(hook.env_from_secrets, env_from_secrets);
@@ -1457,7 +1467,7 @@ mod tests {
         let server_with = make_server(|s| {
             s.image = "ghcr.io/org/app".to_string();
             s.domain = "app.example.com".to_string();
-            s.deploy = parsed_deploy.clone();
+            s.deploy = applied_deploy.clone();
         });
         let diff_after = compute_diff(&repo, &server_with).unwrap();
         assert!(
@@ -1497,14 +1507,22 @@ mod tests {
 
         let update = build_update_payload(&repo_no_deploy);
         assert_eq!(update["deploy"]["hooks"], Value::Null);
+        assert!(update["deploy"].get("strategy").is_none());
+        assert!(update["deploy"].get("drain_timeout").is_none());
+        assert!(update["deploy"].get("timeout").is_none());
         let parsed: crate::api::UpdateAppRequest = serde_json::from_value(update).unwrap();
-        assert!(
-            parsed
-                .deploy
-                .expect("deploy present")
-                .pre_swap_hook()
-                .is_none()
-        );
+        let mut applied = server_with_hook.deploy.clone();
+        applied.strategy = "recreate".to_string();
+        applied.drain_timeout = std::time::Duration::from_secs(15);
+        applied.timeout = Some(std::time::Duration::from_secs(240));
+        parsed
+            .deploy
+            .expect("deploy present")
+            .apply_to(&mut applied);
+        assert!(applied.pre_swap_hook().is_none());
+        assert_eq!(applied.strategy, "recreate");
+        assert_eq!(applied.drain_timeout, std::time::Duration::from_secs(15));
+        assert_eq!(applied.timeout, Some(std::time::Duration::from_secs(240)));
 
         // Repo with [deploy] but hooks removed also diffs and clears hooks.
         let repo_deploy_without_hook = make_repo(|r| {
@@ -1518,12 +1536,11 @@ mod tests {
         let update2 = build_update_payload(&repo_deploy_without_hook);
         assert_eq!(update2["deploy"]["hooks"], Value::Null);
         let parsed2: crate::api::UpdateAppRequest = serde_json::from_value(update2).unwrap();
-        assert!(
-            parsed2
-                .deploy
-                .expect("deploy present")
-                .pre_swap_hook()
-                .is_none()
-        );
+        let mut applied2 = server_with_hook.deploy.clone();
+        parsed2
+            .deploy
+            .expect("deploy present")
+            .apply_to(&mut applied2);
+        assert!(applied2.pre_swap_hook().is_none());
     }
 }

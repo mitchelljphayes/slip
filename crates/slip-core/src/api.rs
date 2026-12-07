@@ -340,7 +340,7 @@ pub struct UpdateAppRequest {
     pub resources: Option<crate::config::ResourceConfig>,
     pub network: Option<crate::config::NetworkConfig>,
     pub health: Option<crate::config::HealthConfig>,
-    pub deploy: Option<crate::config::DeployConfig>,
+    pub deploy: Option<crate::config::DeployUpdate>,
     pub preview: Option<crate::config::AppPreviewConfig>,
     /// Volume mounts for the app.
     #[serde(default)]
@@ -1201,7 +1201,7 @@ async fn handle_update_app(
             updated.health = health;
         }
         if let Some(deploy) = req.deploy {
-            updated.deploy = deploy;
+            deploy.apply_to(&mut updated.deploy);
         }
         if let Some(preview) = req.preview {
             updated.preview = Some(preview);
@@ -8661,5 +8661,135 @@ path = {storage_path:?}
         let hook = updated.deploy.pre_swap_hook().expect("updated pre_swap");
         assert_eq!(hook.command, vec!["./migrate", "--up"]);
         assert_eq!(hook.timeout, std::time::Duration::from_secs(90));
+    }
+
+    #[tokio::test]
+    async fn test_patch_app_preserves_unmanaged_deploy_siblings_on_apply() {
+        let state = create_test_state();
+        let router = build_router(state.clone());
+
+        // Create app with non-default strategy, drain_timeout, and timeout.
+        let create_body = serde_json::json!({
+            "name": "preserveapp",
+            "image": "ghcr.io/org/preserveapp",
+            "domain": "preserveapp.example.com",
+            "port": 3000,
+            "deploy": {
+                "strategy": "recreate",
+                "drain_timeout": "12s",
+                "timeout": "180s"
+            }
+        });
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/apps")
+                    .header("Authorization", format!("Bearer {GLOBAL_SECRET}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(create_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let patch_and_parse = |body: serde_json::Value| {
+            let r = router.clone();
+            async move {
+                let resp = r
+                    .oneshot(
+                        Request::builder()
+                            .method("PATCH")
+                            .uri("/v1/apps/preserveapp")
+                            .header("Authorization", format!("Bearer {GLOBAL_SECRET}"))
+                            .header("Content-Type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<AppResponse>(&bytes).unwrap()
+            }
+        };
+
+        // 1. Env-only apply (no [deploy] in slip.toml) preserves strategy, drain_timeout, timeout.
+        let env_only_repo = crate::repo_config::parse_repo_config(
+            br#"
+[app]
+name = "preserveapp"
+
+[env]
+LOG_LEVEL = "debug"
+"#,
+        )
+        .unwrap();
+        let after_env = patch_and_parse(crate::diff::build_update_payload(&env_only_repo)).await;
+        assert_eq!(
+            after_env.env.get("LOG_LEVEL").map(String::as_str),
+            Some("debug")
+        );
+        assert_eq!(after_env.deploy.strategy, "recreate");
+        assert_eq!(
+            after_env.deploy.drain_timeout,
+            std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            after_env.deploy.timeout,
+            Some(std::time::Duration::from_secs(180))
+        );
+        assert!(after_env.deploy.pre_swap_hook().is_none());
+
+        // 2. Hooks-only apply adds pre_swap while preserving strategy, drain_timeout, timeout.
+        let hooks_only_repo = crate::repo_config::parse_repo_config(
+            br#"
+[app]
+name = "preserveapp"
+
+[env]
+LOG_LEVEL = "debug"
+
+[deploy.hooks.pre_swap]
+command = ["node", "migrate.mjs"]
+timeout = "90s"
+"#,
+        )
+        .unwrap();
+        let after_hook = patch_and_parse(crate::diff::build_update_payload(&hooks_only_repo)).await;
+        assert_eq!(after_hook.deploy.strategy, "recreate");
+        assert_eq!(
+            after_hook.deploy.drain_timeout,
+            std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            after_hook.deploy.timeout,
+            Some(std::time::Duration::from_secs(180))
+        );
+        let hook = after_hook.deploy.pre_swap_hook().expect("hook applied");
+        assert_eq!(hook.command, vec!["node", "migrate.mjs"]);
+        assert_eq!(hook.timeout, std::time::Duration::from_secs(90));
+
+        // 3. Intentional hook removal clears pre_swap while preserving strategy, drain_timeout, timeout.
+        let diff_remove = crate::diff::compute_diff(&env_only_repo, &after_hook).unwrap();
+        assert!(diff_remove.changed, "removing hook must surface in diff");
+        let after_remove = patch_and_parse(crate::diff::build_update_payload(&env_only_repo)).await;
+        assert!(
+            after_remove.deploy.pre_swap_hook().is_none(),
+            "hook must be cleared on intentional removal"
+        );
+        assert_eq!(after_remove.deploy.strategy, "recreate");
+        assert_eq!(
+            after_remove.deploy.drain_timeout,
+            std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            after_remove.deploy.timeout,
+            Some(std::time::Duration::from_secs(180))
+        );
     }
 }

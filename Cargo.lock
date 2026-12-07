@@ -2231,6 +2231,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "ulid",
  "x509-parser",
 ]
