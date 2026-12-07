@@ -7,31 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+## [0.2.0] - 2026-12-07
 
-- **Fix Linux-only compilation failures in managed-service code (SLIP-106).** Five `#[cfg(target_os = "linux")]` code paths that compiled to empty on macOS (and so passed the local verification contract) failed to compile on Linux CI. `InstanceSecretBundle` now borrows `&ServiceStorage` instead of taking ownership, preserving the descriptor-confined unique-owner invariant (no `Clone` of `OwnedFd` or aliased fault-hook `Mutex`); `make_secret_capability` returns `Arc<dyn InstanceSecretCapability + 'a>` tied to `&self`. `ServiceStorage` uses a manual `Debug` impl in test builds to omit the non-`Debug` `fsync_fault_hook` closure and raw `root_fd`. The `marker_tests` module imports `StorageError`. The `make_provider_ctx` test helper no longer returns a `ProviderContext` borrowing a stack-local `FakeInstanceSecrets`; each test owns the fake for at least the context's lifetime. The `services_contract` test helper accepts `Arc<dyn RuntimeBackend>` matching `ServiceController::new`. Additional pre-existing Linux-only clippy lints (redundant closures, `type_complexity` on fault-hook fields, `useless_vec`, `needless_borrow`, `io::Error::other`) and a missing `&` on a `String` → `&str` argument are fixed. No assertions weakened, no tests skipped.
+Slip can now run managed PostgreSQL 18.4 and provision isolated databases
+for apps that declare a dependency on it. PostgreSQL is the only provider;
+S3, KV, and preview bindings are not available in this release.
 
-- **Fix fail-closed marker finalization on parent-fsync failure (SLIP-106).** When the `complete` marker rename succeeds but the parent-directory fsync fails, the provider now restores an `initializing` marker via a compensating atomic temp+rename+fsync and returns `FilesystemCheck`: the controller never persists `Ready` for a marker whose durability barrier failed. If the compensating restore also fails, the error is honest about residual uncertainty. A subsequent provision sees `initializing` and Blocks (operator must inspect), preventing unsafe automatic recovery from an undurable Complete state. Added tests: successful finalize, valid Complete recovery, fsync failure with compensation, compensation-also-fails propagation.
+### Platform and upgrade notes
 
-- **Route secret-capability setup failures through permanent/transient classification (SLIP-106).** `ensure_one` now routes `make_secret_capability` and `ProviderContext::new` errors through the same permanent/transient classification and CAS `Blocked` persistence as provider `ensure` errors, instead of propagating them via `?` without persisting state. Permanent setup failures (e.g. `Blocked` from missing storage) are persisted as `LifecyclePhase::Blocked` and skipped on subsequent ticks (no retry storm). Added cross-platform test for setup-failure persistence and no-retry-after-Blocked.
-
-### Changed
-
-- **Harden managed-service runtime for Podman compatibility (SLIP-106).** Storage root acquisition permits ancestor mount crossings (FCOS `/var`, separate data volumes) using `RESOLVE_BENEATH|NO_SYMLINKS` without `NO_XDEV`; all descendant operations retain full `BENEATH|NO_SYMLINKS|NO_XDEV`. Podman bind mounts use `HostConfig.binds` with `:Z` SELinux relabel (idempotent on non-SELinux hosts). Network aliases set via `NetworkingConfig` at create time. Capability attestation uses same-socket Podman native inspect for `EffectiveCaps`, bound to the Bollard client socket, with timeout, kill_on_drop, bounded stdout, and fail-closed error handling (no fabricated cap_drop, no fallback). Alias verification is backend-specific: Docker requires exactly the service alias; Podman allows the service alias plus deterministic infra aliases (12-char short container ID, managed container name) derived from the verified daemon-returned container ID. Duplicate aliases are rejected. Bind string components are validated against colon/NUL/newline injection before daemon serialization. Contract tests verify the actual postgres process has UID 999, CapEff/Prm/Amb 0, and NoNewPrivs 1 after readiness.
-
-- **Move services-contract CI job to ubuntu-26.04 with pinned Podman 5.7.0 (SLIP-106).** The `services-contract` job now runs on `ubuntu-26.04` (public preview, no SLA) instead of `ubuntu-latest` (24.04, Podman 4.9.3). Ubuntu 26.04 ships Podman 5.7.0 from its official universe repo, which is the closest supported distro package to the macOS dev VM Podman 6.1.1 without resorting to PPAs, static bundles, or source builds. The job installs Podman from distro apt only, asserts the engine version is exactly 5.7.0 (a mismatch fails the job rather than silently drifting), and logs the engine version, systemd version, and rootful socket unit for traceability. The socket readiness check now uses the Docker-compatible `/_ping` endpoint instead of the versioned libpod API path (`/v5.0.0/libpod/info`), which would break across Podman major versions. The macOS dev VM (6.1.1) and CI (5.7.0) are not exact parity by design: both are modern Podman with cgroups v2, SQLite backend, and Netavark/Pasta, and the app uses the Docker-compatible API, not the versioned libpod REST surface. All other CI jobs remain on `ubuntu-latest`. The exit-code guards, nonzero test-count assertion, rootful systemd socket setup, and cleanup step are preserved unchanged.
-
-- **Select distro runc as the services-contract OCI runtime (SLIP-106).** The `services-contract` CI job installs the official Ubuntu 26.04 `runc` package and selects it via a job-owned `containers.conf.d` drop-in (`[engine] runtime = "runc"`) before starting the rootful socket. In the local Ubuntu 26.04 arm64 VM, Podman 5.7.0 with crun stalled during Postgres startup and emitted stacked-label signal denials; switching to official runc 1.4.0 passed all 5 contracts with stock AppArmor enforcing. Behavior is consistent with [container-libs#805](https://github.com/podman-container-tools/container-libs/issues/805); hosted CI validation pending. The tested run retained enforcing AppArmor, NNP, seccomp, mount isolation, and zero final-process capabilities. A new step asserts `podman info` reports `runc` so runtime drift fails the job instead of a false green. `docs/services-framework.md` documents the supported-runtime note and tested matrix.
+- **Back up before upgrading.** On first start, `slipd` applies an additive
+  SQLite migration to `slip.db`. Take a consistent backup of the database,
+  configuration, and secrets before starting the new daemon. To roll back to
+  0.1.1, restore the pre-upgrade database and configuration rather than
+  pointing the old daemon at the migrated database.
+- **Managed services require Linux with `openat2` and a rootful runtime.**
+  The managed-service contract tests run against rootful Podman, not native
+  macOS or rootless Podman. Before enabling services, ensure
+  `<storage.path>/services` already exists, is owned by root with mode
+  `0700`, and is accessible to `slipd`. Do not put symlinks in its path or
+  mount other volumes beneath it. If you rerun `install.sh`, recheck the
+  directory ownership: the installer recursively changes ownership of the
+  data directory to the Slip service user.
+- **Ubuntu 26.04 with Podman 5.7.0:** use the distro `runc` runtime for managed
+  services. In testing, `crun` stalled during PostgreSQL startup with
+  AppArmor denials; `runc` passed with AppArmor still enforcing. See the
+  [managed service guide](docs/services-framework.md#supported-platforms)
+  for the tested configurations.
+- **Removal is not an upgrade or purge.** `slip services rm` refuses active
+  bindings unless forced. Both forms retain data and secrets. Re-add the
+  same name, version, and configuration to reattach the retained instance.
+  Back up service data and secrets, including app-binding credentials, with
+  `slip.db`. Host-reboot persistence is a manual release check, not a CI
+  test.
 
 ### Added
 
-- **App service bindings (SLIP-107).** Repo `[needs.*]` declarations now validate, diff, persist via apply, and provision isolated PostgreSQL databases/roles. Canonical and alias-prefixed env keys are deterministic; credentials are retained in the secrets store and only key names appear in status. Redeploy and detach/reattach preserve data and credentials. Service removal checks live app bindings; re-adding the same service restores its retained instance. Missing-service apply/deploy errors preserve the server remedy and exit 4. Pod binding-key collisions fail explicitly, and rendered secret-bearing manifests are private. Adds API, CLI, schema, lifecycle, and real Linux/Podman binding/isolation contracts.
-
-- **Managed service framework: PostgreSQL provider, controller, API, CLI, and reconciliation (SLIP-106 Part 3/3).** Adds the PostgreSQL 18.4 managed-service provider, a provider-agnostic `ServiceController` with per-service single-flight locks and generation CAS, authenticated `/v1/services` API routes, real `slip services add/list/status/rm` CLI handlers, startup and periodic reconciliation, and `docs/services-framework.md`. The PostgreSQL provider pins `docker.io/library/postgres:18.4-bookworm@sha256:882236b897e39051d2368c5ccc6cda944904723506b2dfc97f2a8f5bc9afa382`, uses `POSTGRES_PASSWORD_FILE` (never `POSTGRES_PASSWORD`), SCRAM host auth, no host ports, `unless-stopped` restart, no-new-privileges, cap_drop ALL then minimal add-back of CHOWN/DAC_OVERRIDE/SETUID/SETGID (the entrypoint gosu clears effective caps; contract tests verify the postgres process has CapEff=0, UID 999), and mounted pgpass for authenticated readiness. The `RuntimeBackend` trait gains `create_and_start_service`, `inspect_service`, `exec_service_probe`, and `is_rootful` with fail-closed defaults. `InstanceSecretCapability` gains `active_secret_mounts` returning validated bind-source file tokens (providers never see plaintext). Rootful runtime verification fails closed on rootless Podman. Ownership verification compares the full tuple (labels, image digest, mounts, network, ports, restart policy). Bootstrap marker ensures crash-consistent provisioning. Remove retains PGDATA and secrets; `--force` bypasses only active-binding refusal. API routes are management-Bearer-only with `Cache-Control: no-store` and allowlisted DTOs. CLI follows the SLIP-86 exit-code contract. Contract tests (`#[ignore]`d) gate on rootful Podman in CI.
-
-- **Internal service model and persistence foundation (SLIP-106 Part 1/3).** Adds the domain contracts and SQLite persistence for managed services without any user-facing service commands. `ServiceName` strict lowercase DNS-label validation, `ProviderKind` closed enum (Postgres only), export-ready `ServiceSpec` with canonical JSON hashing, and internal `ServiceState` with CSPRNG instance IDs, generation compare-and-swap, and retained runtime state. Object-safe `ServiceProvider` trait with instance-scoped secret capability. Additive migration 002 (`slip_metadata`, `services`, `service_state`) with CHECK constraints mirroring Rust validators. Typed `ServiceRepository` with transactional desired and state inserts, generation-safe delete and retain, and atomic retained reattach. No CLI, API, runtime backend, or provider implementation changes.
-
-- **Secure service foundations (SLIP-106 Part 2/3).** Adds strict image-reference value types and Linux descriptor-confined service storage and atomic instance-scoped secret material, without any runtime backend, provider, API, CLI, or reconcile changes. `ImageDigest`/`PinnedImageRef` enforce a fully-qualified `registry/repository[:tag]@sha256:<64hex>` grammar (rejects `latest`, unqualified names, uppercase, whitespace/control, multiple `@`, malformed host labels/ports); `repo_digest()` drops the tag and returns the canonical `registry/repository@digest`. Linux-only `ServiceStorage` opens the trusted root by walking from `/` with held FDs and `openat2(RESOLVE_BENEATH|NO_SYMLINKS|NO_XDEV)`, probes kernel support, verifies UID/mode/type/device/inode on every opened directory/file, and performs all descendant mkdir/open/read/write/rename/unlink/fsync descriptor-relative. `ValidatedBindSource` records object kind and holds duplicated root/source FDs for immediate revalidation. Linux-only `InstanceSecretBundle` implements the Part 1 `InstanceSecretCapability`, namespace `<root>/<instance-id>/`, internally generates the raw password and canonical pgpass (exactly one record plus one LF, strict escaping/parser and read-size cap), writes both files with `O_EXCL|NOFOLLOW` 0600 + `fsync`, validates the exact pair, and atomically swaps the `active.gen` pointer via temp+fsync+rename+parent fsync. Rotation retains old generations; private typed cleanup rejects the active generation and removes only known inactive files descriptor-relative. Rollback guards clean partial inactive generations and pointer temps on pre-commit failure, preserve the original + cleanup error without secret content, and never delete a possibly-active generation after the pointer rename. `SecretBytes` has exact redacted `Debug`/`Display` (writes `<redacted secret>`), no serde, no numeric-byte disclosure. Portable image tests and Linux tests cover traversal/symlink/xdev, UID/mode/type, FD ownership/leaks, source revalidate, atomicity, partial invisibility, pointer switch, rotation, cleanup errors, pgpass formatting, pair mismatch, cross-instance binding, and active cleanup rejection.
+- **Managed PostgreSQL (SLIP-106, #69 and #70).** Use `slip services add
+  postgres` to provision a digest-pinned PostgreSQL 18.4 instance on Slip's
+  network, with no published host ports. Use `slip services list`,
+  `slip services status`, or `slip services rm` to manage it. These
+  operations are also available through the authenticated management API.
+  Slip reconciles the service at startup and periodically afterward, and
+  verifies container ownership before changing or removing it.
+- **App service bindings (SLIP-107, #71).** Add `[needs.db]` with
+  `type = "postgres"` to an app's `slip.toml` and run `slip apply` to
+  provision a database and role. The next deploy injects `DATABASE_URL`;
+  other aliases get a prefix, such as `ANALYTICS_DATABASE_URL`. Status
+  shows key names, not credentials. Detaching and reattaching the same app
+  need preserves its data and credentials.
 
 ## [0.1.1] - 2026-08-16
 
