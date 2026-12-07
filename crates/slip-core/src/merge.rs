@@ -13,9 +13,12 @@
 //! - Extra repo metadata (kind, manifest, pod containers, preview) is kept
 //!   alongside the merged `AppConfig` in `MergedConfig`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::config::AppConfig;
+use crate::config::{
+    AppConfig, AppSecurityConfig, parse_tmpfs_entry, validate_app_command,
+    validate_resource_config, validate_security_config,
+};
 use crate::error::ConfigError;
 use crate::repo_config::{PreviewConfig, RepoConfig};
 
@@ -63,7 +66,26 @@ pub struct MergedVolume {
 /// Returns [`ConfigError::VolumeMissingHostPath`] if a repo-declared volume has
 /// no matching `host_path` in the server config.
 pub fn merge_config(server: &AppConfig, repo: &RepoConfig) -> Result<MergedConfig, ConfigError> {
+    // Validate inputs up front so invalid repo or server values are never
+    // silently masked by precedence rules.
+    validate_app_command(server.app.command.as_deref())?;
+    validate_app_command(repo.app.command.as_deref())?;
+    validate_resource_config(&server.resources)?;
+    if let Some(ref repo_res) = repo.defaults.resources {
+        validate_resource_config(repo_res)?;
+    }
+    if let Some(preview_res) = repo.preview.as_ref().and_then(|p| p.resources.as_ref()) {
+        validate_resource_config(preview_res)?;
+    }
+    validate_security_config(&server.security)?;
+    validate_security_config(&repo.security)?;
+
     let mut merged = server.clone();
+
+    // ── Command: server wins if set, else repo ───────────────────────────────
+    if merged.app.command.is_none() {
+        merged.app.command = repo.app.command.clone();
+    }
 
     // ── Health: repo provides path default if server didn't set one ──────────
     if merged.health.path.is_none() {
@@ -81,7 +103,14 @@ pub fn merge_config(server: &AppConfig, repo: &RepoConfig) -> Result<MergedConfi
         if merged.resources.cpus.is_none() {
             merged.resources.cpus = defaults.cpus.clone();
         }
+        if merged.resources.pids_limit.is_none() {
+            merged.resources.pids_limit = defaults.pids_limit;
+        }
     }
+
+    // ── Security: downward-only merge (server wins per-field / per-target) ───
+    merged.security = merge_security(&server.security, &repo.security)?;
+    validate_security_config(&merged.security)?;
 
     // ── Volumes: match repo volumes to server volumes by mount_path ─────────
     // Build a map of server volumes keyed by mount_path.
@@ -219,6 +248,52 @@ pub fn merge_config(server: &AppConfig, repo: &RepoConfig) -> Result<MergedConfi
     })
 }
 
+/// Merge server and repo `[security]` settings with downward-only semantics.
+///
+/// - `user`: server wins if set, else repo.
+/// - `read_only` / `no_new_privileges`: logical OR (either side hardening applies).
+/// - `cap_drop`: deduplicated union (server entries first, then repo entries).
+/// - `tmpfs`: server entries plus any repo entries whose normalized target path
+///   is not already configured by the server.
+fn merge_security(
+    server: &AppSecurityConfig,
+    repo: &AppSecurityConfig,
+) -> Result<AppSecurityConfig, ConfigError> {
+    let mut cap_drop = server.cap_drop.clone();
+    let mut seen_caps: HashSet<&str> = server
+        .cap_drop
+        .iter()
+        .map(|c| c.strip_prefix("CAP_").unwrap_or(c.as_str()))
+        .collect();
+    for cap in &repo.cap_drop {
+        let normalized = cap.strip_prefix("CAP_").unwrap_or(cap.as_str());
+        if seen_caps.insert(normalized) {
+            cap_drop.push(cap.clone());
+        }
+    }
+
+    let mut tmpfs = server.tmpfs.clone();
+    let mut seen_targets: HashSet<&str> = HashSet::new();
+    for entry in &server.tmpfs {
+        let (target, _) = parse_tmpfs_entry(entry)?;
+        seen_targets.insert(target);
+    }
+    for entry in &repo.tmpfs {
+        let (target, _) = parse_tmpfs_entry(entry)?;
+        if seen_targets.insert(target) {
+            tmpfs.push(entry.clone());
+        }
+    }
+
+    Ok(AppSecurityConfig {
+        user: server.user.clone().or_else(|| repo.user.clone()),
+        read_only: server.read_only || repo.read_only,
+        no_new_privileges: server.no_new_privileges || repo.no_new_privileges,
+        cap_drop,
+        tmpfs,
+    })
+}
+
 /// The result of merging repo + server config.
 ///
 /// Contains the merged `AppConfig` (base: server, enriched with repo defaults)
@@ -254,12 +329,12 @@ mod tests {
 
     use super::*;
     use crate::config::{
-        AppConfig, AppInfo, DeployConfig, HealthConfig, NetworkConfig, ResourceConfig,
-        RoutingConfig,
+        AppConfig, AppInfo, AppSecurityConfig, DeployConfig, HealthConfig, NetworkConfig,
+        ResourceConfig, RoutingConfig,
     };
     use crate::repo_config::{
-        RemoteConfig, RepoAppInfo, RepoConfig, RepoDefaults, RepoHealthConfig, RepoResourceConfig,
-        RepoRouteEntry, RepoRoutingConfig,
+        RemoteConfig, RepoAppInfo, RepoConfig, RepoDefaults, RepoHealthConfig, RepoRouteEntry,
+        RepoRoutingConfig,
     };
 
     fn base_server_config() -> AppConfig {
@@ -268,6 +343,7 @@ mod tests {
                 name: "testapp".to_string(),
                 image: "ghcr.io/org/testapp".to_string(),
                 secret: None,
+                command: None,
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
@@ -292,6 +368,7 @@ mod tests {
             env: HashMap::new(),
             env_file: None,
             resources: ResourceConfig::default(),
+            security: AppSecurityConfig::default(),
             network: NetworkConfig::default(),
             preview: None,
             volumes: Vec::new(),
@@ -306,6 +383,7 @@ mod tests {
                 kind: "container".to_string(),
                 manifest: None,
                 image: None,
+                command: None,
             },
             health: RepoHealthConfig::default(),
             routing: RepoRoutingConfig::default(),
@@ -316,6 +394,7 @@ mod tests {
             deploy: None,
             remote: RemoteConfig::default(),
             needs: BTreeMap::new(),
+            security: AppSecurityConfig::default(),
         }
     }
 
@@ -379,9 +458,10 @@ mod tests {
     fn merge_repo_provides_resource_defaults() {
         let server = base_server_config();
         let mut repo = minimal_repo_config("testapp");
-        repo.defaults.resources = Some(RepoResourceConfig {
+        repo.defaults.resources = Some(ResourceConfig {
             memory: Some("512m".to_string()),
             cpus: Some("0.5".to_string()),
+            pids_limit: None,
         });
 
         let merged = merge_config(&server, &repo).unwrap();
@@ -399,9 +479,10 @@ mod tests {
         server.resources.cpus = Some("2.0".to_string());
 
         let mut repo = minimal_repo_config("testapp");
-        repo.defaults.resources = Some(RepoResourceConfig {
+        repo.defaults.resources = Some(ResourceConfig {
             memory: Some("256m".to_string()),
             cpus: Some("0.25".to_string()),
+            pids_limit: None,
         });
 
         let merged = merge_config(&server, &repo).unwrap();
@@ -420,9 +501,10 @@ mod tests {
         // server.resources.cpus is None
 
         let mut repo = minimal_repo_config("testapp");
-        repo.defaults.resources = Some(RepoResourceConfig {
+        repo.defaults.resources = Some(ResourceConfig {
             memory: Some("256m".to_string()),
             cpus: Some("0.5".to_string()),
+            pids_limit: None,
         });
 
         let merged = merge_config(&server, &repo).unwrap();
@@ -1028,5 +1110,104 @@ mod tests {
         });
 
         assert!(merge_config(&server, &repo).is_err());
+    }
+
+    // ── Security, pids_limit, and command merge ──────────────────────────────
+
+    #[test]
+    fn merge_pids_limit_and_command_server_wins_else_repo() {
+        let mut server = base_server_config();
+        let mut repo = minimal_repo_config("testapp");
+        repo.defaults.resources = Some(ResourceConfig {
+            memory: None,
+            cpus: None,
+            pids_limit: Some(64),
+        });
+        repo.app.command = Some(vec!["node".into(), "repo.js".into()]);
+
+        let merged = merge_config(&server, &repo).unwrap();
+        assert_eq!(merged.app.resources.pids_limit, Some(64));
+        assert_eq!(
+            merged.app.app.command.as_deref(),
+            Some(&["node".to_string(), "repo.js".to_string()][..])
+        );
+
+        server.resources.pids_limit = Some(128);
+        server.app.command = Some(vec!["node".into(), "server.js".into()]);
+        let merged = merge_config(&server, &repo).unwrap();
+        assert_eq!(merged.app.resources.pids_limit, Some(128));
+        assert_eq!(
+            merged.app.app.command.as_deref(),
+            Some(&["node".to_string(), "server.js".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn merge_security_is_downward_only_with_server_precedence() {
+        let mut server = base_server_config();
+        server.security = AppSecurityConfig {
+            user: Some("2000:2000".into()),
+            read_only: false,
+            no_new_privileges: true,
+            cap_drop: vec!["NET_RAW".into()],
+            tmpfs: vec!["/tmp:size=256m".into()],
+        };
+        let mut repo = minimal_repo_config("testapp");
+        repo.security = AppSecurityConfig {
+            user: Some("1000:1000".into()),
+            read_only: true,
+            no_new_privileges: false,
+            cap_drop: vec!["ALL".into(), "CAP_NET_RAW".into()],
+            tmpfs: vec!["/tmp:size=64m".into(), "/run:size=16m".into()],
+        };
+
+        let merged = merge_config(&server, &repo).unwrap();
+        assert_eq!(merged.app.security.user.as_deref(), Some("2000:2000"));
+        assert!(merged.app.security.read_only);
+        assert!(merged.app.security.no_new_privileges);
+        assert_eq!(merged.app.security.cap_drop, vec!["NET_RAW", "ALL"]);
+        assert_eq!(
+            merged.app.security.tmpfs,
+            vec!["/tmp:size=256m", "/run:size=16m"]
+        );
+
+        // Non-canonical repo tmpfs path cannot bypass server-wins target dedup.
+        let mut bypass_repo = minimal_repo_config("testapp");
+        bypass_repo.security.tmpfs = vec!["//tmp:size=1g".into()];
+        assert!(merge_config(&server, &bypass_repo).is_err());
+    }
+
+    #[test]
+    fn merge_rejects_invalid_security_pids_or_command() {
+        let server = base_server_config();
+
+        let mut bad_sec = minimal_repo_config("testapp");
+        bad_sec.security.cap_drop = vec!["lowercase".into()];
+        assert!(merge_config(&server, &bad_sec).is_err());
+
+        let mut bad_pids = minimal_repo_config("testapp");
+        bad_pids.defaults.resources = Some(ResourceConfig {
+            pids_limit: Some(-5),
+            ..Default::default()
+        });
+        assert!(merge_config(&server, &bad_pids).is_err());
+
+        let mut bad_preview_pids = minimal_repo_config("testapp");
+        bad_preview_pids.preview = Some(PreviewConfig {
+            enabled: true,
+            ttl: None,
+            max: None,
+            resources: Some(ResourceConfig {
+                pids_limit: Some(0),
+                ..Default::default()
+            }),
+            database: None,
+            hooks: None,
+        });
+        assert!(merge_config(&server, &bad_preview_pids).is_err());
+
+        let mut bad_cmd = minimal_repo_config("testapp");
+        bad_cmd.app.command = Some(vec![]);
+        assert!(merge_config(&server, &bad_cmd).is_err());
     }
 }

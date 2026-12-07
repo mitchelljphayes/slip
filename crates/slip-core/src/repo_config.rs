@@ -64,6 +64,9 @@ pub struct RepoConfig {
     /// repo-side declaration of what the app needs.
     #[serde(default)]
     pub needs: BTreeMap<String, crate::needs::Need>,
+    /// Typed, downward-only container security hardening (`[security]`).
+    #[serde(default)]
+    pub security: crate::config::AppSecurityConfig,
 }
 
 /// Basic application identity from the repo config.
@@ -77,6 +80,9 @@ pub struct RepoAppInfo {
     pub manifest: Option<String>,
     /// Container image (e.g. "ghcr.io/org/app"). Required for create-on-first-apply.
     pub image: Option<String>,
+    /// Optional exec-form argv override (e.g. `["node", "dist/jobs.cjs"]`).
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
 }
 
 fn default_app_kind() -> String {
@@ -191,14 +197,7 @@ impl RepoRoutingConfig {
 /// Default resource configuration from the repo config.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RepoDefaults {
-    pub resources: Option<RepoResourceConfig>,
-}
-
-/// Resource limits from the repo config.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct RepoResourceConfig {
-    pub memory: Option<String>,
-    pub cpus: Option<String>,
+    pub resources: Option<crate::config::ResourceConfig>,
 }
 
 /// Deploy configuration from the repo config.
@@ -227,7 +226,7 @@ pub struct PreviewConfig {
     #[serde(default, with = "option_duration_serde")]
     pub ttl: Option<Duration>,
     pub max: Option<u32>,
-    pub resources: Option<RepoResourceConfig>,
+    pub resources: Option<crate::config::ResourceConfig>,
     pub database: Option<PreviewDatabaseConfig>,
     pub hooks: Option<PreviewHooks>,
 }
@@ -867,6 +866,43 @@ env_from_secrets = { DATABASE_URL = "MIGRATION_DATABASE_URL" }
                 .get("DATABASE_URL")
                 .map(String::as_str),
             Some("MIGRATION_DATABASE_URL")
+        );
+    }
+
+    #[test]
+    fn parse_repo_config_with_security_pids_limit_and_command() {
+        let toml = r#"
+[app]
+name = "jobs"
+command = ["node", "dist/jobs.cjs"]
+
+[defaults.resources]
+memory = "256m"
+pids_limit = 64
+
+[security]
+user = "1000:1000"
+read_only = true
+no_new_privileges = true
+cap_drop = ["ALL"]
+tmpfs = ["/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000"]
+"#;
+        let cfg = parse_repo_config(toml.as_bytes()).unwrap();
+        assert_eq!(
+            cfg.app.command.as_deref(),
+            Some(&["node".to_string(), "dist/jobs.cjs".to_string()][..])
+        );
+        assert_eq!(
+            cfg.defaults.resources.as_ref().and_then(|r| r.pids_limit),
+            Some(64)
+        );
+        assert_eq!(cfg.security.user.as_deref(), Some("1000:1000"));
+        assert!(cfg.security.read_only);
+        assert!(cfg.security.no_new_privileges);
+        assert_eq!(cfg.security.cap_drop, vec!["ALL"]);
+        assert_eq!(
+            cfg.security.tmpfs,
+            vec!["/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000"]
         );
     }
 }

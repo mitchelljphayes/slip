@@ -117,6 +117,7 @@ fn build_deploy_state(
             name: app_name.to_string(),
             image: TEST_IMAGE.to_string(),
             secret: None,
+            command: None,
         },
         routing: RoutingConfig {
             domain: Some(format!("{app_name}.example.test")),
@@ -136,6 +137,7 @@ fn build_deploy_state(
         env: HashMap::new(),
         env_file: None,
         resources: ResourceConfig::default(),
+        security: slip_core::AppSecurityConfig::default(),
         network: NetworkConfig {
             name: "bridge".to_string(),
         },

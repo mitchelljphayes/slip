@@ -2339,6 +2339,7 @@ fn build_podman_hook_deploy_state(
             name: app_name.to_string(),
             image: HOOK_TEST_IMAGE.to_string(),
             secret: None,
+            command: None,
         },
         routing: slip_core::RoutingConfig {
             domain: Some(format!("{app_name}.example.test")),
@@ -2358,6 +2359,7 @@ fn build_podman_hook_deploy_state(
         env: std::collections::HashMap::new(),
         env_file: None,
         resources: slip_core::ResourceConfig::default(),
+        security: slip_core::AppSecurityConfig::default(),
         network: slip_core::NetworkConfig {
             name: "slip".to_string(),
         },

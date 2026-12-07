@@ -634,6 +634,42 @@ pub struct VolumeConfig {
     pub read_only: bool,
 }
 
+/// Typed, downward-only container security hardening (`[security]`).
+///
+/// Every field can only restrict privileges, never escalate them.
+/// Deliberately omits `privileged`, `cap_add`, and `network_mode: host`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppSecurityConfig {
+    /// Non-root user (`user[:group]` or `uid[:gid]`, e.g. `"1000:1000"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Mount the container root filesystem read-only.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Set `no-new-privileges:true` on the container.
+    #[serde(default)]
+    pub no_new_privileges: bool,
+    /// Linux capabilities to drop (e.g. `["ALL"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cap_drop: Vec<String>,
+    /// Tmpfs mounts in `<target>` or `<target>:<options>` form
+    /// (e.g. `"/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tmpfs: Vec<String>,
+}
+
+impl AppSecurityConfig {
+    /// Returns `true` when no security hardening fields are set.
+    pub fn is_empty(&self) -> bool {
+        self.user.is_none()
+            && !self.read_only
+            && !self.no_new_privileges
+            && self.cap_drop.is_empty()
+            && self.tmpfs.is_empty()
+    }
+}
+
 /// Per-application configuration loaded from `apps/<name>.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AppConfig {
@@ -647,6 +683,9 @@ pub struct AppConfig {
     pub env_file: Option<EnvFileConfig>,
     #[serde(default)]
     pub resources: ResourceConfig,
+    /// Typed, downward-only container security hardening (`[security]`).
+    #[serde(default, skip_serializing_if = "AppSecurityConfig::is_empty")]
+    pub security: AppSecurityConfig,
     #[serde(default)]
     pub network: NetworkConfig,
     /// Optional per-app preview configuration.
@@ -668,6 +707,9 @@ pub struct AppInfo {
     pub name: String,
     pub image: String,
     pub secret: Option<String>,
+    /// Optional exec-form argv override (e.g. `["node", "dist/jobs.cjs"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
 }
 
 /// A single route entry in the server-side routing config.
@@ -840,10 +882,15 @@ pub struct EnvFileConfig {
 }
 
 /// Container resource limits.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ResourceConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<String>,
+    /// Maximum number of processes/threads (`pids_limit > 0` when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_limit: Option<i64>,
 }
 
 /// Container network settings.
@@ -1010,6 +1057,278 @@ pub fn validate_pre_swap_hook(hook: &PreSwapHookConfig) -> Result<(), ConfigErro
     }
     Ok(())
 }
+
+// ─── Security, resource, and command validation ───────────────────────────────
+
+const BLOCKED_TMPFS_PREFIXES: &[&str] = &["/proc", "/sys", "/dev"];
+
+const ALLOWED_TMPFS_FLAGS: &[&str] = &[
+    "rw",
+    "ro",
+    "nosuid",
+    "nodev",
+    "noexec",
+    "noatime",
+    "nodiratime",
+    "relatime",
+    "strictatime",
+];
+
+/// Validate a single `<key>=<value>` or bare flag token from tmpfs mount options.
+fn validate_tmpfs_option(target: &str, tok: &str) -> Result<(), ConfigError> {
+    if tok.is_empty() {
+        return Err(ConfigError::Internal(format!(
+            "security.tmpfs options for '{target}' contain an empty option token"
+        )));
+    }
+
+    if let Some((key, val)) = tok.split_once('=') {
+        let valid = match key {
+            "size" => {
+                let num_part = val
+                    .strip_suffix(['k', 'm', 'g', 'K', 'M', 'G'])
+                    .unwrap_or(val);
+                !num_part.is_empty()
+                    && num_part.bytes().all(|b| b.is_ascii_digit())
+                    && num_part.parse::<u64>().is_ok_and(|n| n > 0)
+            }
+            "mode" => {
+                (3..=4).contains(&val.len()) && val.bytes().all(|b| (b'0'..=b'7').contains(&b))
+            }
+            "uid" | "gid" => {
+                !val.is_empty()
+                    && val.bytes().all(|b| b.is_ascii_digit())
+                    && val.parse::<u32>().is_ok()
+            }
+            "nr_inodes" | "nr_blocks" => {
+                !val.is_empty()
+                    && val.bytes().all(|b| b.is_ascii_digit())
+                    && val.parse::<u64>().is_ok_and(|n| n > 0)
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(ConfigError::Internal(format!(
+                "security.tmpfs option '{tok}' for '{target}' is not allowed"
+            )));
+        }
+        return Ok(());
+    }
+
+    if !ALLOWED_TMPFS_FLAGS.contains(&tok) {
+        return Err(ConfigError::Internal(format!(
+            "security.tmpfs flag '{tok}' for '{target}' is not allowed (allowed flags: {})",
+            ALLOWED_TMPFS_FLAGS.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Parse a `<target>` or `<target>:<options>` tmpfs specification.
+///
+/// Enforces canonical absolute paths (no trailing `/`, no `//`, no `.` or `..`,
+/// no pseudo-fs prefixes `/proc`, `/sys`, `/dev`) and validates every mount
+/// option against a strict downward-only allowlist.
+pub fn parse_tmpfs_entry(entry: &str) -> Result<(&str, &str), ConfigError> {
+    let (target, options) = match entry.split_once(':') {
+        Some((t, opts)) => {
+            if opts.is_empty() {
+                return Err(ConfigError::Internal(format!(
+                    "security.tmpfs entry '{entry}' has a trailing ':' with empty options"
+                )));
+            }
+            if opts.contains(':') {
+                return Err(ConfigError::Internal(format!(
+                    "security.tmpfs options for '{t}' must not contain ':'"
+                )));
+            }
+            (t, opts)
+        }
+        None => (entry, ""),
+    };
+
+    if !target.starts_with('/') {
+        return Err(ConfigError::Internal(format!(
+            "security.tmpfs target '{entry}' must be an absolute path starting with '/'"
+        )));
+    }
+    if target == "/" {
+        return Err(ConfigError::Internal(
+            "security.tmpfs target cannot be '/'".to_string(),
+        ));
+    }
+    if target.ends_with('/') {
+        return Err(ConfigError::Internal(format!(
+            "security.tmpfs target '{target}' must not have a trailing '/'"
+        )));
+    }
+    if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ConfigError::Internal(format!(
+            "security.tmpfs target '{target}' must not contain whitespace or control characters"
+        )));
+    }
+    for seg in target[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ConfigError::Internal(format!(
+                "security.tmpfs target '{target}' must be a canonical path without empty, '.', or '..' segments"
+            )));
+        }
+    }
+    for blocked in BLOCKED_TMPFS_PREFIXES {
+        if target == *blocked
+            || target
+                .strip_prefix(blocked)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Err(ConfigError::Internal(format!(
+                "security.tmpfs target '{target}' is blocked (matches '{blocked}')"
+            )));
+        }
+    }
+
+    if !options.is_empty() {
+        if options.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ConfigError::Internal(format!(
+                "security.tmpfs options for '{target}' must not contain whitespace or control characters"
+            )));
+        }
+        for tok in options.split(',') {
+            validate_tmpfs_option(target, tok)?;
+        }
+    }
+
+    Ok((target, options))
+}
+
+/// Validate a single POSIX user or group identifier (`uid` or name).
+///
+/// When `is_user` is true, root (`"root"` or numeric UID `0`) is rejected so
+/// `[security].user` can never escalate a container to root.
+fn validate_posix_id(part: &str, is_user: bool) -> Result<(), ConfigError> {
+    static POSIX_NAME_RE: OnceLock<Regex> = OnceLock::new();
+    let label = if is_user { "user" } else { "group" };
+
+    if part.is_empty() {
+        return Err(ConfigError::Internal(format!(
+            "security.user has an empty {label} component"
+        )));
+    }
+
+    if part.bytes().all(|b| b.is_ascii_digit()) {
+        let id = part.parse::<u32>().map_err(|_| {
+            ConfigError::Internal(format!("security.user {label} ID '{part}' overflows u32"))
+        })?;
+        if is_user && id == 0 {
+            return Err(ConfigError::Internal(
+                "security.user must be non-root (UID 0 is forbidden)".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let name_re = POSIX_NAME_RE
+        .get_or_init(|| Regex::new(r"^[a-zA-Z_][a-zA-Z0-9._-]*$").expect("valid posix regex"));
+    if !name_re.is_match(part) {
+        return Err(ConfigError::Internal(format!(
+            "security.user {label} '{part}' is invalid: expected non-negative integer ID or POSIX name matching ^[a-zA-Z_][a-zA-Z0-9._-]*$"
+        )));
+    }
+    if is_user && part == "root" {
+        return Err(ConfigError::Internal(
+            "security.user must be non-root ('root' is forbidden)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate downward-only container security configuration (`[security]`).
+pub fn validate_security_config(security: &AppSecurityConfig) -> Result<(), ConfigError> {
+    static CAP_RE: OnceLock<Regex> = OnceLock::new();
+
+    if let Some(ref user) = security.user {
+        let mut parts = user.split(':');
+        let user_part = parts.next().unwrap_or("");
+        let group_part = parts.next();
+        if parts.next().is_some() {
+            return Err(ConfigError::Internal(format!(
+                "security.user '{user}' must have at most one ':' separator (user[:group] or uid[:gid])"
+            )));
+        }
+        validate_posix_id(user_part, true)?;
+        if let Some(group) = group_part {
+            validate_posix_id(group, false)?;
+        }
+    }
+
+    let cap_re =
+        CAP_RE.get_or_init(|| Regex::new(r"^[A-Z][A-Z0-9_]*$").expect("valid capability regex"));
+    for cap in &security.cap_drop {
+        if cap == "CAP_ALL" {
+            return Err(ConfigError::Internal(
+                "security.cap_drop entry 'CAP_ALL' is invalid: use 'ALL' instead".to_string(),
+            ));
+        }
+        if !cap_re.is_match(cap) {
+            return Err(ConfigError::Internal(format!(
+                "security.cap_drop entry '{cap}' is invalid: expected uppercase capability name matching ^[A-Z][A-Z0-9_]*$ (e.g. 'ALL', 'NET_RAW')"
+            )));
+        }
+    }
+
+    let mut seen_targets = std::collections::HashSet::new();
+    for entry in &security.tmpfs {
+        let (target, _) = parse_tmpfs_entry(entry)?;
+        if !seen_targets.insert(target) {
+            return Err(ConfigError::Internal(format!(
+                "security.tmpfs contains duplicate mount target '{target}'"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate container resource limits (`[resources]`).
+pub fn validate_resource_config(resources: &ResourceConfig) -> Result<(), ConfigError> {
+    if let Some(pids_limit) = resources.pids_limit
+        && pids_limit <= 0
+    {
+        return Err(ConfigError::Internal(format!(
+            "resources.pids_limit must be greater than 0, got {pids_limit}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate optional exec-form `[app].command`.
+pub fn validate_app_command(command: Option<&[String]>) -> Result<(), ConfigError> {
+    if let Some(argv) = command {
+        if argv.is_empty() {
+            return Err(ConfigError::Internal(
+                "app.command must be non-empty when set (omit it to use the image default)"
+                    .to_string(),
+            ));
+        }
+        if argv[0].is_empty()
+            || argv[0].contains('\0')
+            || argv[0].contains('\n')
+            || argv[0].contains('\r')
+        {
+            return Err(ConfigError::Internal(
+                "app.command[0] must be a non-empty executable without NUL or newline characters"
+                    .to_string(),
+            ));
+        }
+        if argv.iter().any(|arg| arg.contains('\0')) {
+            return Err(ConfigError::Internal(
+                "app.command arguments must not contain NUL characters".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ─── TLS strategy validation ──────────────────────────────────────────────────
 
 /// Context for TLS strategy validation.
 pub struct ValidationCtx<'a> {
@@ -1394,6 +1713,17 @@ pub fn load_config_with_mode(
             if let Some(hook) = app_cfg.deploy.pre_swap_hook() {
                 validate_pre_swap_hook(hook)?;
             }
+
+            // Validate app command, resource limits, and security hardening.
+            validate_app_command(app_cfg.app.command.as_deref()).map_err(|e| {
+                ConfigError::Internal(format!("apps.{}.app.command: {e}", app_cfg.app.name))
+            })?;
+            validate_resource_config(&app_cfg.resources).map_err(|e| {
+                ConfigError::Internal(format!("apps.{}.resources: {e}", app_cfg.app.name))
+            })?;
+            validate_security_config(&app_cfg.security).map_err(|e| {
+                ConfigError::Internal(format!("apps.{}.security: {e}", app_cfg.app.name))
+            })?;
 
             // Validate TLS strategies on routing and route entries.
             if let Some(routing_tls) = &app_cfg.routing.tls {
@@ -3591,5 +3921,232 @@ command = ["echo", "ok"]
                 "expected invalid hook: {hook:?}"
             );
         }
+    }
+
+    // ── Security, pids_limit, and command validation + round-trip ────────────
+
+    #[test]
+    fn validate_security_config_accepts_valid_inputs() {
+        let sec = AppSecurityConfig {
+            user: Some("1000:1000".to_string()),
+            read_only: true,
+            no_new_privileges: true,
+            cap_drop: vec!["ALL".to_string(), "NET_RAW".to_string()],
+            tmpfs: vec![
+                "/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777,uid=1000,gid=1000,nr_inodes=4096"
+                    .to_string(),
+                "/run".to_string(),
+            ],
+        };
+        assert!(validate_security_config(&sec).is_ok());
+
+        for user in [
+            "nobody",
+            "node",
+            "node:node",
+            "app_user:app-group",
+            "1000",
+            "u.1:g_2",
+        ] {
+            let s = AppSecurityConfig {
+                user: Some(user.to_string()),
+                ..Default::default()
+            };
+            assert!(validate_security_config(&s).is_ok(), "user '{user}'");
+        }
+    }
+
+    #[test]
+    fn validate_security_config_rejects_invalid_inputs() {
+        for bad_user in [
+            "",
+            "root",
+            "root:root",
+            "0",
+            "0:0",
+            "00:1000",
+            "0:1000",
+            "-1",
+            ".",
+            "..",
+            "4294967296",
+            "1000:4294967296",
+            "1000:1000:extra",
+            "root user",
+            "1000\n",
+            "a\0b",
+            ":1000",
+            "1000:",
+        ] {
+            let s = AppSecurityConfig {
+                user: Some(bad_user.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                validate_security_config(&s).is_err(),
+                "expected invalid user '{bad_user}'"
+            );
+        }
+
+        for bad_cap in ["", "all", "CAP_ALL", "NET-RAW", "123", "NET RAW"] {
+            let s = AppSecurityConfig {
+                cap_drop: vec![bad_cap.to_string()],
+                ..Default::default()
+            };
+            assert!(
+                validate_security_config(&s).is_err(),
+                "expected invalid cap_drop '{bad_cap}'"
+            );
+        }
+
+        for bad_tmpfs in [
+            vec!["tmp"],
+            vec!["/"],
+            vec!["//tmp"],
+            vec!["/tmp/"],
+            vec!["/tmp/."],
+            vec!["/tmp/../etc"],
+            vec!["/proc"],
+            vec!["/proc/self"],
+            vec!["/sys"],
+            vec!["/dev/shm"],
+            vec!["/tmp with space"],
+            vec!["/tmp\n:rw"],
+            vec!["/tmp:"],
+            vec!["/tmp:rw:Z"],
+            vec!["/tmp:rw,,nosuid"],
+            vec!["/tmp:suid"],
+            vec!["/tmp:dev"],
+            vec!["/tmp:exec"],
+            vec!["/tmp:bind"],
+            vec!["/tmp:rshared"],
+            vec!["/tmp:context=unconfined_u:object_r:container_file_t:s0"],
+            vec!["/tmp:size=0"],
+            vec!["/tmp:mode=999"],
+            vec!["/tmp:rw\0"],
+            vec!["/tmp", "/tmp:size=64m"],
+        ] {
+            let s = AppSecurityConfig {
+                tmpfs: bad_tmpfs.into_iter().map(String::from).collect(),
+                ..Default::default()
+            };
+            assert!(
+                validate_security_config(&s).is_err(),
+                "expected invalid tmpfs {:?}",
+                s.tmpfs
+            );
+        }
+    }
+
+    #[test]
+    fn app_security_config_rejects_unknown_fields() {
+        for bad_toml in [
+            "[security]\nprivileged = true\n",
+            "[security]\ncap_add = [\"SYS_ADMIN\"]\n",
+            "[security]\nread_only_rootfs = true\n",
+            "[security]\nno_new_privs = true\n",
+        ] {
+            #[derive(Deserialize)]
+            struct Wrapper {
+                #[allow(dead_code)]
+                security: AppSecurityConfig,
+            }
+            assert!(
+                toml::from_str::<Wrapper>(bad_toml).is_err(),
+                "expected deny_unknown_fields to reject:\n{bad_toml}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_resource_and_command_inputs() {
+        assert!(
+            validate_resource_config(&ResourceConfig {
+                pids_limit: Some(64),
+                ..Default::default()
+            })
+            .is_ok()
+        );
+        for bad_pids in [0, -1, -100] {
+            assert!(
+                validate_resource_config(&ResourceConfig {
+                    pids_limit: Some(bad_pids),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+        }
+
+        assert!(validate_app_command(None).is_ok());
+        assert!(validate_app_command(Some(&["node".into(), "dist/jobs.cjs".into()])).is_ok());
+        assert!(validate_app_command(Some(&[])).is_err());
+        assert!(validate_app_command(Some(&[String::new()])).is_err());
+        assert!(validate_app_command(Some(&["sh\n-c".into()])).is_err());
+        assert!(validate_app_command(Some(&["sh\0".into()])).is_err());
+        assert!(validate_app_command(Some(&["node".into(), "a\0b".into()])).is_err());
+    }
+
+    #[test]
+    fn app_config_hardening_toml_round_trip_and_load_validation() {
+        let dir = setup_config_dir();
+        write_file(
+            dir.path(),
+            "slip.toml",
+            "[server]\n[caddy]\n[auth]\nsecret = \"s\"\n[storage]\n",
+        );
+
+        let app_toml = r#"
+[app]
+name = "jobs"
+image = "ghcr.io/org/jobs"
+command = ["node", "dist/jobs.cjs"]
+
+[health]
+
+[deploy]
+
+[resources]
+memory = "256m"
+pids_limit = 64
+
+[security]
+user = "1000:1000"
+read_only = true
+no_new_privileges = true
+cap_drop = ["ALL"]
+tmpfs = ["/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000"]
+"#;
+        let parsed: AppConfig = toml::from_str(app_toml).unwrap();
+        write_app_config(dir.path(), &parsed).unwrap();
+
+        let (_slip, apps) = load_config(dir.path()).unwrap();
+        let loaded = &apps["jobs"];
+        assert_eq!(
+            loaded.app.command.as_deref(),
+            Some(&["node".to_string(), "dist/jobs.cjs".to_string()][..])
+        );
+        assert_eq!(loaded.resources.pids_limit, Some(64));
+        assert_eq!(loaded.security, parsed.security);
+
+        // App without [security] does not emit a [security] section when written.
+        let mut minimal = parsed.clone();
+        minimal.app.name = "plain".to_string();
+        minimal.app.command = None;
+        minimal.resources.pids_limit = None;
+        minimal.security = AppSecurityConfig::default();
+        write_app_config(dir.path(), &minimal).unwrap();
+        let raw_plain = std::fs::read_to_string(dir.path().join("apps/plain.toml")).unwrap();
+        assert!(
+            !raw_plain.contains("[security]"),
+            "empty security config should be omitted from TOML:\n{raw_plain}"
+        );
+
+        // Invalid pids_limit fails load_config.
+        write_file(
+            dir.path(),
+            "apps/bad.toml",
+            "[app]\nname = \"bad\"\nimage = \"img\"\n[health]\n[deploy]\n[resources]\npids_limit = 0\n",
+        );
+        assert!(load_config(dir.path()).is_err());
     }
 }

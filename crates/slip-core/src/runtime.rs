@@ -22,10 +22,28 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::ResourceConfig;
+use crate::config::{AppSecurityConfig, ResourceConfig};
 use crate::error::RuntimeError;
 use crate::merge::MergedVolume;
 use crate::services::image_ref::PinnedImageRef;
+
+/// Options for creating and starting an application container.
+#[derive(Debug, Clone)]
+pub struct ContainerStartOptions<'a> {
+    pub app_name: &'a str,
+    pub image: &'a str,
+    pub tag: &'a str,
+    pub container_port: u16,
+    pub env_vars: &'a [String],
+    pub network: &'a str,
+    pub resources: &'a ResourceConfig,
+    pub volumes: &'a [MergedVolume],
+    pub security: &'a AppSecurityConfig,
+    pub command: Option<&'a [String]>,
+    /// Apply `unless-stopped` restart policy (true for production apps,
+    /// false for ephemeral preview containers).
+    pub restart_unless_stopped: bool,
+}
 
 // ─── Service-safe container spec (SLIP-106 Part 3) ───────────────────────────
 
@@ -355,17 +373,10 @@ pub trait RuntimeBackend: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RuntimeError>> + Send + 'a>>;
 
     /// Create and start a container; returns `(container_id, host_port)`.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     fn create_and_start<'a>(
         &'a self,
-        app_name: &'a str,
-        image: &'a str,
-        tag: &'a str,
-        container_port: u16,
-        env_vars: Vec<String>,
-        network: &'a str,
-        resources: &'a ResourceConfig,
-        volumes: &'a [MergedVolume],
+        opts: ContainerStartOptions<'a>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(String, u16), RuntimeError>> + Send + 'a>,
     >;
