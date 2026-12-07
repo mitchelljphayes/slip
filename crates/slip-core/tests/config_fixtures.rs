@@ -68,8 +68,14 @@ fn app_pod_fixture_parses() {
     // Two routes (the `container` field is repo-config-only and silently ignored
     // by serde when parsing as AppConfig).
     assert_eq!(app.routing.routes.len(), 2);
-    assert_eq!(app.routing.routes[0].hostname, "statstream.yourdomain.com");
-    assert_eq!(app.routing.routes[1].hostname, "dagster.yourdomain.com");
+    assert_eq!(
+        app.routing.routes[0].hostname.as_deref(),
+        Some("statstream.yourdomain.com")
+    );
+    assert_eq!(
+        app.routing.routes[1].hostname.as_deref(),
+        Some("dagster.yourdomain.com")
+    );
     // Two volumes.
     assert_eq!(app.volumes.len(), 2);
     assert_eq!(

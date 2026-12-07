@@ -109,15 +109,26 @@ pub enum CaddyError {
          with the expected @id so Slip can manage it."
     )]
     TlsPolicyConflict { subject: String, policy_id: String },
-    /// Another Caddy server (from a Caddyfile) already claims the listener
-    /// that slip's `slip` server needs. This is a fatal configuration error.
-    #[error(
-        "Caddy server '{server}' (from your Caddyfile) already claims {listener}. \
-         slip owns {listener} via its 'slip' server. \
-         Remove site blocks from the Caddyfile, use [deploy] for the webhook \
-         and 'slip services expose' / static routes for other hosts."
-    )]
+    /// Another Caddy server already claims the listener that slip needs.
+    #[error("{}", format_listener_conflict(server, listener))]
     ListenerConflict { server: String, listener: String },
+}
+
+fn format_listener_conflict(server: &str, listener: &str) -> String {
+    if listener == ":443" {
+        format!(
+            "Caddy server '{server}' (from your Caddyfile) already claims {listener}. \
+             slip owns {listener} via its 'slip' server. \
+             Remove site blocks from the Caddyfile, use [deploy] for the webhook \
+             and 'slip services expose' / static routes for other hosts."
+        )
+    } else {
+        format!(
+            "Caddy server '{server}' already claims {listener}. \
+             Choose an unused loopback port for routing.listen or remove the \
+             conflicting listener from '{server}'."
+        )
+    }
 }
 
 /// Errors that can occur when interacting with the Docker daemon.

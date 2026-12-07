@@ -808,7 +808,14 @@ pub async fn run_slipd_checks(
         .as_ref()
         .map(|c| c.caddy.admin_api.clone())
         .unwrap_or_else(|| "http://localhost:2019".to_string());
-    checks.extend(check_caddy_admin(&caddy_admin, timeout_secs).await);
+    let needs_https = cfg.slip_toml.as_ref().is_none_or(|slip| {
+        slip_core::reconcile::needs_https_server(
+            slip.deploy.as_ref(),
+            slip.preview.as_ref(),
+            &cfg.apps,
+        )
+    });
+    checks.extend(check_caddy_admin(&caddy_admin, needs_https, timeout_secs).await);
 
     // Registry checks.
     checks.extend(check_registry(cfg, timeout_secs).await);
@@ -838,7 +845,11 @@ pub async fn run_slipd_checks(
 
 /// Check 4 (admin/server/443): Caddy admin reachable + slip server block +
 /// :443 conflict.
-async fn check_caddy_admin(admin_api: &str, timeout_secs: u64) -> Vec<VerificationCheck> {
+async fn check_caddy_admin(
+    admin_api: &str,
+    needs_https: bool,
+    timeout_secs: u64,
+) -> Vec<VerificationCheck> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs.min(5)))
         .build()
@@ -881,6 +892,24 @@ async fn check_caddy_admin(admin_api: &str, timeout_secs: u64) -> Vec<Verificati
             String::from("timeout contacting Caddy admin API"),
             Some(String::from("is Caddy running? systemctl status caddy")),
         )),
+    }
+
+    if !needs_https {
+        out.push(VerificationCheck::new(
+            "caddy.slip_server",
+            "slip HTTP server block exists",
+            CheckStatus::Skipped,
+            String::from("no :443 hostname routes configured (loopback-only or workers)"),
+            None,
+        ));
+        out.push(VerificationCheck::new(
+            "caddy.listener_conflict",
+            "Caddy :443 listener conflict",
+            CheckStatus::Skipped,
+            String::from("slip does not claim :443 (loopback-only or workers)"),
+            None,
+        ));
+        return out;
     }
 
     // caddy.slip_server + caddy.listener_conflict
@@ -1328,8 +1357,10 @@ async fn check_tls(
     }
     for app in cfg.apps.values() {
         for route in app.routing.effective_routes() {
-            if !hosts.contains(&route.hostname) {
-                hosts.push(route.hostname);
+            if let Some(hostname) = route.hostname
+                && !hosts.contains(&hostname)
+            {
+                hosts.push(hostname);
             }
         }
     }
@@ -1625,8 +1656,10 @@ async fn check_dns(
     }
     for app in cfg.apps.values() {
         for route in app.routing.effective_routes() {
-            if !hosts.contains(&route.hostname) {
-                hosts.push(route.hostname);
+            if let Some(hostname) = route.hostname
+                && !hosts.contains(&hostname)
+            {
+                hosts.push(hostname);
             }
         }
     }
@@ -3364,5 +3397,43 @@ mod tests {
             std::env::remove_var("SLIP_TEST_CONFIG_DIR");
         }
         assert!(matches!(outcome, fix::FixOutcome::NothingToDo(_)));
+    }
+
+    #[tokio::test]
+    async fn check_caddy_admin_skips_443_checks_on_loopback_only_host() {
+        use axum::{Json, Router, routing::get};
+
+        let app = Router::new().route(
+            "/config/",
+            get(|| async {
+                Json(serde_json::json!({
+                    "apps": {
+                        "http": {
+                            "servers": {
+                                "srv0": {"listen": [":443"], "routes": []}
+                            }
+                        }
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let admin_api = format!("http://127.0.0.1:{port}");
+        let checks = check_caddy_admin(&admin_api, false, 5).await;
+        assert_eq!(checks.len(), 3);
+        assert_eq!(checks[0].name, "caddy.reachable");
+        assert_eq!(checks[0].status, CheckStatus::Pass);
+        assert_eq!(checks[1].name, "caddy.slip_server");
+        assert_eq!(checks[1].status, CheckStatus::Skipped);
+        assert_eq!(checks[2].name, "caddy.listener_conflict");
+        assert_eq!(checks[2].status, CheckStatus::Skipped);
+
+        // When :443 IS needed, the foreign :443 server still fails both checks.
+        let strict_checks = check_caddy_admin(&admin_api, true, 5).await;
+        assert_eq!(strict_checks[1].status, CheckStatus::Fail);
+        assert_eq!(strict_checks[2].status, CheckStatus::Fail);
     }
 }

@@ -52,7 +52,10 @@ pub struct PersistedAppState {
 /// Persisted route state for a single route.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedRouteState {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
     pub port: u16,
 }
 
@@ -68,6 +71,7 @@ impl From<&AppRuntimeState> for PersistedAppState {
                 .iter()
                 .map(|r| PersistedRouteState {
                     hostname: r.hostname.clone(),
+                    listen: r.listen.clone(),
                     port: r.port,
                 })
                 .collect(),
@@ -100,6 +104,7 @@ impl From<PersistedAppState> for AppRuntimeState {
                 .into_iter()
                 .map(|r| RouteState {
                     hostname: r.hostname,
+                    listen: r.listen,
                     port: r.port,
                 })
                 .collect(),
@@ -301,38 +306,14 @@ pub async fn reconcile_routes(
     states: &HashMap<String, AppRuntimeState>,
     app_configs: &HashMap<String, AppConfig>,
 ) -> Result<(), CaddyError> {
-    let routes: Vec<RouteInfo> = states
-        .iter()
-        .filter_map(|(app_name, state)| {
-            if state.status != AppStatus::Running {
-                return None;
-            }
-            // Use current_routes if available, otherwise fall back to single port
-            let route_infos: Vec<RouteInfo> = if !state.current_routes.is_empty() {
-                state
-                    .current_routes
-                    .iter()
-                    .map(|r| RouteInfo {
-                        app_name: app_name.clone(),
-                        domain: r.hostname.clone(),
-                        port: r.port,
-                    })
-                    .collect()
-            } else {
-                let port = state.current_port?;
-                let Some(config) = app_configs.get(app_name) else {
-                    tracing::warn!(app = %app_name, "no config found for running app, skipping route reconciliation");
-                    return None;
-                };
-                vec![RouteInfo {
-                    app_name: app_name.clone(),
-                    domain: config.routing.domain.clone().unwrap_or_default(),
-                    port,
-                }]
-            };
-            Some(route_infos)
+    let routes: Vec<RouteInfo> = crate::reconcile::collect_running_app_routes(states, app_configs)
+        .into_iter()
+        .map(|(app_name, _idx, r)| RouteInfo {
+            app_name,
+            domain: r.hostname,
+            listen: r.listen,
+            port: r.port,
         })
-        .flatten()
         .collect();
 
     if routes.is_empty() {
@@ -376,6 +357,7 @@ pub async fn reconcile_preview_routes(
             Some(RouteInfo {
                 app_name: preview_app_name,
                 domain,
+                listen: None,
                 port,
             })
         })
@@ -403,10 +385,7 @@ pub async fn reconcile_preview_routes(
             app = %route.app_name,
             route_id = %route_id,
         );
-        let r = vec![Route {
-            hostname: route.domain.clone(),
-            port: route.port,
-        }];
+        let r = vec![Route::hostname(route.domain.clone(), route.port)];
         if let Err(e) = caddy.set_routes(&route.app_name, &r).await {
             tracing::warn!(
                 app = %route.app_name,
@@ -727,6 +706,7 @@ mod tests {
             name: "myapp".to_string(),
             image: "ghcr.io/org/myapp".to_string(),
             domain: "myapp.example.com".to_string(),
+            listen: None,
             port: 8080,
             secret: None,
             env: HM::new(),
@@ -916,6 +896,7 @@ mod tests {
                 },
                 routing: crate::config::RoutingConfig {
                     domain: Some("app1.example.com".to_string()),
+                    listen: None,
                     port: Some(80),
                     routes: vec![],
                     tls: None,
@@ -999,6 +980,7 @@ mod tests {
                 },
                 routing: crate::config::RoutingConfig {
                     domain: Some("app1.example.com".to_string()),
+                    listen: None,
                     port: Some(80),
                     routes: vec![],
                     tls: None,
@@ -1286,5 +1268,45 @@ mod tests {
         // Should succeed with no routes to reconcile.
         let result = reconcile_preview_routes(&caddy, &preview_states).await;
         assert!(result.is_ok(), "empty reconcile should succeed");
+    }
+
+    #[test]
+    fn test_persisted_state_backward_compat_without_listen_and_round_trip_with_listen() {
+        // Legacy state JSON without `listen` field must deserialize cleanly.
+        let legacy_json = r#"{
+            "current_tag": "v1.0.0",
+            "previous_tag": null,
+            "current_container_id": "cid-old",
+            "current_port": 54321,
+            "current_routes": [
+                { "hostname": "legacy.example.com", "port": 54321 }
+            ],
+            "deployed_at": null
+        }"#;
+        let persisted: PersistedAppState =
+            serde_json::from_str(legacy_json).expect("legacy JSON should deserialize");
+        let runtime = AppRuntimeState::from(persisted);
+        assert_eq!(runtime.current_routes.len(), 1);
+        assert_eq!(runtime.current_routes[0].hostname, "legacy.example.com");
+        assert!(runtime.current_routes[0].listen.is_none());
+        assert_eq!(runtime.current_routes[0].port, 54321);
+
+        // Round-trip loopback listen route state.
+        let dir = TempDir::new().unwrap();
+        let mut loopback_state = sample_state();
+        loopback_state.current_routes = vec![RouteState {
+            hostname: String::new(),
+            listen: Some("127.0.0.1:14889".to_string()),
+            port: 54321,
+        }];
+        save_app_state(dir.path(), "loopapp", &loopback_state).unwrap();
+        let loaded = load_app_states(dir.path()).unwrap();
+        let restored = &loaded["loopapp"];
+        assert_eq!(restored.current_routes.len(), 1);
+        assert_eq!(
+            restored.current_routes[0].listen.as_deref(),
+            Some("127.0.0.1:14889")
+        );
+        assert_eq!(restored.current_routes[0].port, 54321);
     }
 }

@@ -226,7 +226,10 @@ pub struct DeploySummary {
 /// Route status for an app.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RouteStatus {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
     pub port: u16,
 }
 
@@ -302,9 +305,13 @@ pub struct CreateAppRequest {
     pub needs: std::collections::BTreeMap<String, crate::needs::Need>,
     pub name: String,
     pub image: String,
-    pub domain: String,
-    #[serde(default = "default_app_port")]
-    pub port: u16,
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Fixed loopback HTTP-only Caddy listener address (e.g. "127.0.0.1:14889").
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
     pub secret: Option<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
@@ -334,6 +341,8 @@ pub struct UpdateAppRequest {
     pub needs: Option<std::collections::BTreeMap<String, crate::needs::Need>>,
     pub image: Option<String>,
     pub domain: Option<String>,
+    #[serde(default)]
+    pub listen: Option<String>,
     pub port: Option<u16>,
     pub secret: Option<String>,
     pub env: Option<HashMap<String, String>>,
@@ -411,6 +420,8 @@ pub struct AppResponse {
     pub name: String,
     pub image: String,
     pub domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
     pub port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
@@ -437,6 +448,7 @@ impl From<&AppConfig> for AppResponse {
             name: cfg.app.name.clone(),
             image: cfg.app.image.clone(),
             domain: cfg.routing.domain.clone().unwrap_or_default(),
+            listen: cfg.routing.listen.clone(),
             port: cfg.routing.port.unwrap_or(0),
             // Don't expose the secret in responses
             secret: None,
@@ -1084,6 +1096,12 @@ async fn handle_create_app(
     }
 
     // Build AppConfig from request
+    let routes = req.routes.unwrap_or_default();
+    let port = match req.port {
+        Some(p) => Some(p),
+        None if routes.is_empty() => Some(default_app_port()),
+        None => None,
+    };
     let app_config = AppConfig {
         app: crate::config::AppInfo {
             name: req.name.clone(),
@@ -1091,9 +1109,10 @@ async fn handle_create_app(
             secret: req.secret,
         },
         routing: crate::config::RoutingConfig {
-            domain: Some(req.domain),
-            port: Some(req.port),
-            routes: req.routes.unwrap_or_default(),
+            domain: req.domain.filter(|d| !d.is_empty()),
+            listen: req.listen.filter(|l| !l.is_empty()),
+            port,
+            routes,
             tls: req.tls,
         },
         health: req.health.unwrap_or_default(),
@@ -1112,13 +1131,32 @@ async fn handle_create_app(
             .map_err(|e| AppError::BadRequest(e.to_string()))?;
     }
 
+    // Validate routing (loopback listen addresses, mutual exclusion, TLS conflicts,
+    // and cross-app listen address uniqueness).
+    crate::config::validate_app_routing(&req.name, &app_config.routing)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    {
+        let apps = state.apps.read().await;
+        crate::config::validate_unique_listen_addrs(
+            &req.name,
+            &app_config.routing,
+            apps.iter().map(|(k, v)| (k.as_str(), v)),
+        )
+        .map_err(|e| AppError::Conflict(e.to_string()))?;
+    }
+
     let _bindings_lease = prepare_bindings(&state, &app_config).await?;
-    persist_app(&state, &app_config).await?;
-    state
-        .apps
-        .write()
-        .await
-        .insert(req.name.clone(), app_config.clone());
+    {
+        let mut apps = state.apps.write().await;
+        crate::config::validate_unique_listen_addrs(
+            &req.name,
+            &app_config.routing,
+            apps.iter().map(|(k, v)| (k.as_str(), v)),
+        )
+        .map_err(|e| AppError::Conflict(e.to_string()))?;
+        persist_app(&state, &app_config).await?;
+        apps.insert(req.name.clone(), app_config.clone());
+    }
     let app_response = AppResponse::from(&app_config);
 
     info!(app = %req.name, "app created");
@@ -1172,12 +1210,64 @@ async fn handle_update_app(
 
         let mut updated = existing.clone();
 
-        // Merge updates (only update fields that are Some)
+        // Merge updates (only update fields that are Some; preserve omitted sibling fields)
         if let Some(image) = req.image {
             updated.app.image = image;
         }
-        if let Some(domain) = req.domain {
-            updated.routing.domain = Some(domain);
+        let req_routes_provided = req.routes.is_some();
+        match (req.domain, req.listen) {
+            (Some(domain), Some(listen)) => {
+                let norm_domain = (!domain.is_empty()).then_some(domain);
+                let norm_listen = (!listen.is_empty()).then_some(listen);
+                if norm_domain.is_some() && norm_listen.is_some() {
+                    // Both provided in the same request: preserve both so validation fails closed.
+                    updated.routing.domain = norm_domain;
+                    updated.routing.listen = norm_listen;
+                } else if let Some(d) = norm_domain {
+                    updated.routing.domain = Some(d);
+                    updated.routing.listen = None;
+                    if !req_routes_provided {
+                        updated.routing.routes.clear();
+                    }
+                } else if let Some(l) = norm_listen {
+                    updated.routing.listen = Some(l);
+                    updated.routing.domain = None;
+                    if !req_routes_provided {
+                        updated.routing.routes.clear();
+                    }
+                    if req.tls.is_none() && existing.routing.listen.is_none() {
+                        updated.routing.tls = None;
+                    }
+                } else {
+                    updated.routing.domain = None;
+                    updated.routing.listen = None;
+                }
+            }
+            (Some(domain), None) => {
+                let normalized = (!domain.is_empty()).then_some(domain);
+                if normalized.is_some() {
+                    updated.routing.listen = None;
+                    if !req_routes_provided {
+                        updated.routing.routes.clear();
+                    }
+                }
+                updated.routing.domain = normalized;
+            }
+            (None, Some(listen)) => {
+                let normalized = (!listen.is_empty()).then_some(listen);
+                if normalized.is_some() {
+                    updated.routing.domain = None;
+                    if !req_routes_provided {
+                        updated.routing.routes.clear();
+                    }
+                    if req.tls.is_none() && existing.routing.listen.is_none() {
+                        // Switching from domain to listen clears stale domain TLS setting.
+                        updated.routing.tls = None;
+                    }
+                }
+                updated.routing.listen = normalized;
+            }
+            (None, None) => {}
         }
         if let Some(port) = req.port {
             updated.routing.port = Some(port);
@@ -1209,12 +1299,42 @@ async fn handle_update_app(
         if let Some(volumes) = req.volumes {
             updated.volumes = volumes;
         }
-        if let Some(routes) = req.routes {
+        if let Some(mut routes) = req.routes {
+            if !routes.is_empty() {
+                for r in &mut routes {
+                    if r.listen.is_none()
+                        && r.tls.is_none()
+                        && let Some(ref host) = r.hostname
+                        && let Some(prev) = existing
+                            .routing
+                            .routes
+                            .iter()
+                            .find(|p| p.hostname.as_deref() == Some(host.as_str()))
+                    {
+                        r.tls = prev.tls;
+                    }
+                }
+                if req.tls.is_none() && routes.iter().any(|r| r.listen.is_some()) {
+                    updated.routing.tls = None;
+                }
+                updated.routing.domain = None;
+                updated.routing.listen = None;
+            }
             updated.routing.routes = routes;
         }
         if let Some(tls) = req.tls {
             updated.routing.tls = Some(tls);
         }
+
+        // Validate updated routing and cross-app listen address uniqueness.
+        crate::config::validate_app_routing(&name, &updated.routing)
+            .map_err(|e| AppError::BadRequest(e.to_string()))?;
+        crate::config::validate_unique_listen_addrs(
+            &name,
+            &updated.routing,
+            apps.iter().map(|(k, v)| (k.as_str(), v)),
+        )
+        .map_err(|e| AppError::Conflict(e.to_string()))?;
 
         updated
     };
@@ -1225,12 +1345,17 @@ async fn handle_update_app(
     }
 
     let _bindings_lease = prepare_bindings(&state, &updated_config).await?;
-    persist_app(&state, &updated_config).await?;
-    state
-        .apps
-        .write()
-        .await
-        .insert(name.clone(), updated_config.clone());
+    {
+        let mut apps = state.apps.write().await;
+        crate::config::validate_unique_listen_addrs(
+            &name,
+            &updated_config.routing,
+            apps.iter().map(|(k, v)| (k.as_str(), v)),
+        )
+        .map_err(|e| AppError::Conflict(e.to_string()))?;
+        persist_app(&state, &updated_config).await?;
+        apps.insert(name.clone(), updated_config.clone());
+    }
     let app_response = AppResponse::from(&updated_config);
 
     info!(app = %name, "app updated");
@@ -1244,16 +1369,17 @@ async fn handle_delete_app(
     Path(name): Path<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
     let _app_guard = lock_app(&state, &name)?;
-    // Remove from apps map
-    {
+    // Remove from apps map (capture configured route count before removal).
+    let configured_route_count = {
         let mut apps = state.apps.write().await;
-        if apps.remove(&name).is_none() {
-            return Err(AppError::NotFound(format!(
+        let removed = apps.remove(&name).ok_or_else(|| {
+            AppError::NotFound(format!(
                 "app '{}' not found, register it via POST /v1/apps or run `slip apply`",
                 name
-            )));
-        }
-    }
+            ))
+        })?;
+        removed.routing.effective_routes().len()
+    };
 
     // Full teardown: stop container, remove Caddy route, clean up state
     // Get runtime state if exists
@@ -1274,14 +1400,15 @@ async fn handle_delete_app(
     }
 
     // Route removal needs the count that the reconcile loop would re-add;
-    // the map is already gone, so fall back to one for a single-route app.
-    let route_count = state
+    // take the max of runtime routes, configured routes, and 1.
+    let runtime_route_count = state
         .app_states
         .read()
         .await
         .get(&name)
         .map(|s| s.current_routes.len())
-        .unwrap_or(1);
+        .unwrap_or(0);
+    let route_count = runtime_route_count.max(configured_route_count).max(1);
     if let Err(e) = state.caddy.remove_routes(&name, route_count).await {
         warn!(app = %name, error = %e, "failed to remove Caddy routes during app deletion");
     }
@@ -2606,23 +2733,28 @@ async fn handle_app_status(
     };
 
     // ── Routes from runtime state ──────────────────────────────────────────
-    let routes: Vec<RouteStatus> = if let Some(ref rs) = runtime_state {
+    let routes: Vec<RouteStatus> = if let Some(ref rs) = runtime_state
+        && !rs.current_routes.is_empty()
+    {
         rs.current_routes
             .iter()
             .map(|r| RouteStatus {
                 hostname: r.hostname.clone(),
+                listen: r.listen.clone(),
                 port: r.port,
             })
             .collect()
     } else {
         // Fall back to config routes.
+        let active_port = runtime_state.as_ref().and_then(|rs| rs.current_port);
         app_cfg
             .routing
             .effective_routes()
             .into_iter()
             .filter_map(|r| {
-                r.port.map(|p| RouteStatus {
-                    hostname: r.hostname,
+                active_port.or(r.port).map(|p| RouteStatus {
+                    hostname: r.hostname.unwrap_or_default(),
+                    listen: r.listen,
                     port: p,
                 })
             })
@@ -2694,10 +2826,13 @@ async fn handle_app_status(
         None
     };
 
-    // ── Cert status (from Caddy TLS policies) ──────────────────────────────
-    let cert = if !routes.is_empty() {
-        // Query Caddy for the TLS issuer of the first route's hostname.
-        let hostname = &routes[0].hostname;
+    // ── Cert status (from Caddy TLS policies, hostname routes only) ────────
+    let cert = if let Some(hostname) = routes
+        .iter()
+        .find(|r| r.listen.is_none() && !r.hostname.is_empty())
+        .map(|r| r.hostname.as_str())
+    {
+        // Query Caddy for the TLS issuer of the first hostname route.
         match state.caddy.get_tls_issuer(hostname).await {
             Ok(Some(issuer)) => Some(CertStatus {
                 issuer,
@@ -3733,6 +3868,7 @@ mod tests {
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
+                listen: None,
                 port: Some(3000),
                 routes: vec![],
                 tls: None,
@@ -7186,6 +7322,7 @@ path = {storage_path:?}
                     kind: Some("container".to_string()),
                     current_routes: vec![crate::deploy::RouteState {
                         hostname: "testapp.example.com".to_string(),
+                        listen: None,
                         port: 54321,
                     }],
                     ..Default::default()
@@ -8791,5 +8928,207 @@ timeout = "90s"
             after_remove.deploy.timeout,
             Some(std::time::Duration::from_secs(180))
         );
+    }
+
+    // ── Loopback listen API tests (POST/PATCH/status) ────────────────────────
+
+    async fn api_json_req(
+        state: &Arc<AppState>,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, Vec<u8>) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", auth_header(GLOBAL_SECRET));
+        let req_body = match body {
+            Some(v) => {
+                req = req.header("Content-Type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = build_router(state.clone())
+            .oneshot(req.body(req_body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, bytes)
+    }
+
+    #[tokio::test]
+    async fn test_api_loopback_listen_create_validate_and_conflict() {
+        let state = create_test_state();
+
+        let (status, body) = api_json_req(
+            &state,
+            "POST",
+            "/v1/apps",
+            Some(serde_json::json!({
+                "name": "loop-a",
+                "image": "ghcr.io/org/loop-a",
+                "listen": "127.0.0.1:14889",
+                "port": 3000
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let created: AppResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(created.listen.as_deref(), Some("127.0.0.1:14889"));
+        assert!(created.domain.is_empty());
+
+        // Multi-route create omitting flat `port` must not inject default 8080.
+        let (status, body) = api_json_req(
+            &state,
+            "POST",
+            "/v1/apps",
+            Some(serde_json::json!({
+                "name": "loop-multi",
+                "image": "ghcr.io/org/loop-multi",
+                "routes": [{"listen": "127.0.0.1:14893", "port": 3000}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let multi: AppResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(multi.port, 0);
+        assert_eq!(multi.routes.len(), 1);
+        assert_eq!(multi.routes[0].port, Some(3000));
+
+        // Non-loopback, domain+listen, tls+listen -> 400; duplicate listen -> 409.
+        for (payload, expected) in [
+            (
+                serde_json::json!({"name": "loop-bad", "image": "ghcr.io/org/a", "listen": "0.0.0.0:14890", "port": 3000}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"name": "loop-both", "image": "ghcr.io/org/a", "domain": "both.example.com", "listen": "127.0.0.1:14891", "port": 3000}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"name": "loop-tls", "image": "ghcr.io/org/a", "listen": "127.0.0.1:14892", "tls": "internal", "port": 3000}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"name": "loop-b", "image": "ghcr.io/org/b", "listen": "127.0.0.1:14889", "port": 3000}),
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let (st, _) = api_json_req(&state, "POST", "/v1/apps", Some(payload)).await;
+            assert_eq!(st, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_patch_preserves_listen_on_env_update_and_switches_cleanly() {
+        let state = create_test_state();
+
+        let (st, _) = api_json_req(
+            &state,
+            "POST",
+            "/v1/apps",
+            Some(serde_json::json!({
+                "name": "loop-patch",
+                "image": "ghcr.io/org/loop-patch",
+                "listen": "127.0.0.1:14895",
+                "port": 3000
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Env-only PATCH preserves `listen`.
+        let (st, body) = api_json_req(
+            &state,
+            "PATCH",
+            "/v1/apps/loop-patch",
+            Some(serde_json::json!({"env": {"FOO": "bar"}})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let after_env: AppResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(after_env.listen.as_deref(), Some("127.0.0.1:14895"));
+        assert_eq!(after_env.env.get("FOO").map(String::as_str), Some("bar"));
+
+        // Switch listen -> domain clears listen.
+        let (st, body) = api_json_req(
+            &state,
+            "PATCH",
+            "/v1/apps/loop-patch",
+            Some(serde_json::json!({"domain": "loop-patch.example.com", "tls": "internal"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let after_domain: AppResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(after_domain.domain, "loop-patch.example.com");
+        assert!(after_domain.listen.is_none());
+        assert_eq!(after_domain.tls, Some(crate::config::TlsStrategy::Internal));
+
+        // Switch to multi-route with per-route TLS, then update routes omitting TLS -> preserved.
+        let (st, _) = api_json_req(
+            &state,
+            "PATCH",
+            "/v1/apps/loop-patch",
+            Some(serde_json::json!({
+                "routes": [{"hostname": "api.example.com", "port": 3000, "tls": "internal"}]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, body) = api_json_req(
+            &state,
+            "PATCH",
+            "/v1/apps/loop-patch",
+            Some(serde_json::json!({
+                "routes": [{"hostname": "api.example.com", "port": 3001}]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let after_routes: AppResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            after_routes.routes[0].tls,
+            Some(crate::config::TlsStrategy::Internal)
+        );
+
+        // Switch multi-route -> flat listen clears stale routes, domain, and tls.
+        let (st, body) = api_json_req(
+            &state,
+            "PATCH",
+            "/v1/apps/loop-patch",
+            Some(serde_json::json!({"listen": "127.0.0.1:14896"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let after_listen: AppResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(after_listen.listen.as_deref(), Some("127.0.0.1:14896"));
+        assert!(after_listen.domain.is_empty());
+        assert!(after_listen.routes.is_empty());
+        assert!(after_listen.tls.is_none());
+
+        // Status returns listen route and no TLS cert.
+        let (st, status_body) =
+            api_json_req(&state, "GET", "/v1/apps/loop-patch/status", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let status_json: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status_json["routes"][0]["listen"], "127.0.0.1:14896");
+        assert!(status_json.get("cert").is_none() || status_json["cert"].is_null());
+
+        // Empty listen string normalizes to unset (worker).
+        let (st, body) = api_json_req(
+            &state,
+            "PATCH",
+            "/v1/apps/loop-patch",
+            Some(serde_json::json!({"listen": ""})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let cleared: AppResponse = serde_json::from_slice(&body).unwrap();
+        assert!(cleared.listen.is_none());
     }
 }

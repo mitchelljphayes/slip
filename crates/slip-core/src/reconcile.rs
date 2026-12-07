@@ -28,7 +28,7 @@ use tokio::sync::oneshot;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::api::AppState;
-use crate::caddy::{CaddyClient, Route, RouteInfo};
+use crate::caddy::{CaddyClient, Route};
 use crate::config::AppConfig;
 use crate::config::{CaddyTlsConfig, ServerDeployConfig, ServerPreviewConfig, TlsStrategy};
 use crate::deploy::{AppRuntimeState, AppStatus};
@@ -163,6 +163,32 @@ pub async fn run_reconcile(state: &AppState) -> ReconcileSummary {
     reconcile_tick(&ctx, &default_backoff()).await
 }
 
+/// Returns `true` if slip needs its `:443` `slip` Caddy HTTP server block.
+///
+/// When `[deploy].domain` is unset, `[preview]` is unset, and every configured
+/// app routes exclusively via loopback `routing.listen` (or is a worker), slip
+/// skips claiming `:443` so it can coexist cleanly with an existing Caddyfile
+/// on `:443`.
+pub fn needs_https_server(
+    deploy: Option<&ServerDeployConfig>,
+    preview: Option<&ServerPreviewConfig>,
+    apps: &HashMap<String, AppConfig>,
+) -> bool {
+    if deploy
+        .and_then(|d| d.domain.as_deref())
+        .is_some_and(|d| !d.is_empty())
+        || preview.is_some()
+    {
+        return true;
+    }
+    apps.values().any(|app| {
+        app.routing
+            .effective_routes()
+            .iter()
+            .any(|r| r.hostname.as_deref().is_some_and(|h| !h.is_empty()))
+    })
+}
+
 /// One reconcile tick against an explicit [`ReconcileContext`].
 ///
 /// This is the core per-tick logic, extracted so tests (and the chaos
@@ -181,7 +207,10 @@ pub async fn reconcile_tick(
 
     // ── 1. Re-apply infrastructure idempotently (collect-and-continue) ──────
     // These are cheap no-ops when the state already matches (GET-then-apply).
-    if let Err(e) = ctx.caddy.bootstrap().await {
+    // Skip claiming :443 when only loopback listen routes (or workers) exist.
+    if needs_https_server(ctx.deploy.as_ref(), ctx.preview.as_ref(), &ctx.apps)
+        && let Err(e) = ctx.caddy.bootstrap().await
+    {
         tracing::warn!(error = %e, "reconcile: bootstrap failed (will retry next tick)");
     }
 
@@ -220,30 +249,59 @@ pub async fn reconcile_tick(
 /// exponential backoff. Collects failures without aborting (fixes the
 /// fail-fast bug in `CaddyClient::reconcile`).
 ///
+/// Preserves per-app route slot indices (`0..n`) for multi-route apps and
+/// supports both `:443` hostname routes and loopback `routing.listen` servers.
+///
 /// Both the live loop ([`run_reconcile`]) and startup (see `slipd::main`)
 /// call this. Each failure is logged with `app` and `route_id` tracing
 /// fields and recorded in the returned [`ReconcileSummary`].
-pub async fn reconcile_app_routes(
-    caddy: &CaddyClient,
+/// Collect per-route reconciliation entries for all running apps, preserving
+/// each app's slot index (`0..n`).
+pub(crate) fn collect_running_app_routes(
     states: &HashMap<String, AppRuntimeState>,
     app_configs: &HashMap<String, AppConfig>,
-    backoff: &ExponentialBuilder,
-) -> ReconcileSummary {
-    // Build the flat route list, same logic as state::reconcile_routes.
-    let routes: Vec<RouteInfo> = states
+) -> Vec<(String, usize, Route)> {
+    let parse_listen =
+        |app_name: &str, raw: Option<&str>| -> Option<Option<std::net::SocketAddr>> {
+            match raw {
+                Some(l) => match crate::config::parse_loopback_listen_addr(l) {
+                    Ok(addr) => Some(Some(addr)),
+                    Err(e) => {
+                        tracing::warn!(
+                            app = %app_name,
+                            listen = %l,
+                            error = %e,
+                            "invalid listen address, skipping route"
+                        );
+                        None
+                    }
+                },
+                None => Some(None),
+            }
+        };
+
+    states
         .iter()
         .filter_map(|(app_name, state)| {
             if state.status != AppStatus::Running {
                 return None;
             }
-            let route_infos: Vec<RouteInfo> = if !state.current_routes.is_empty() {
+            let app_routes: Vec<(String, usize, Route)> = if !state.current_routes.is_empty() {
                 state
                     .current_routes
                     .iter()
-                    .map(|r| RouteInfo {
-                        app_name: app_name.clone(),
-                        domain: r.hostname.clone(),
-                        port: r.port,
+                    .enumerate()
+                    .filter_map(|(idx, r)| {
+                        let listen = parse_listen(app_name, r.listen.as_deref())?;
+                        Some((
+                            app_name.clone(),
+                            idx,
+                            Route {
+                                hostname: r.hostname.clone(),
+                                listen,
+                                port: r.port,
+                            },
+                        ))
                     })
                     .collect()
             } else {
@@ -255,16 +313,38 @@ pub async fn reconcile_app_routes(
                     );
                     return None;
                 };
-                vec![RouteInfo {
-                    app_name: app_name.clone(),
-                    domain: config.routing.domain.clone().unwrap_or_default(),
-                    port,
-                }]
+                config
+                    .routing
+                    .effective_routes()
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(idx, r)| {
+                        let listen = parse_listen(app_name, r.listen.as_deref())?;
+                        Some((
+                            app_name.clone(),
+                            idx,
+                            Route {
+                                hostname: r.hostname.unwrap_or_default(),
+                                listen,
+                                port,
+                            },
+                        ))
+                    })
+                    .collect()
             };
-            Some(route_infos)
+            Some(app_routes)
         })
         .flatten()
-        .collect();
+        .collect()
+}
+
+pub async fn reconcile_app_routes(
+    caddy: &CaddyClient,
+    states: &HashMap<String, AppRuntimeState>,
+    app_configs: &HashMap<String, AppConfig>,
+    backoff: &ExponentialBuilder,
+) -> ReconcileSummary {
+    let routes = collect_running_app_routes(states, app_configs);
 
     let mut summary = ReconcileSummary {
         routes_total: routes.len(),
@@ -278,32 +358,33 @@ pub async fn reconcile_app_routes(
 
     tracing::info!(route_count = routes.len(), "reconciling caddy routes");
 
-    for route in &routes {
-        // route_id follows the slip-{app}-{index} naming used by set_routes.
-        // Each RouteInfo maps to a single route at index 0 (multi-route apps
-        // expand to multiple RouteInfo entries, each with its own hostname).
-        let route_id = format!("slip-{}-0", route.app_name);
+    for (app_name, idx, route) in &routes {
+        let route_id = if route.listen.is_some() {
+            format!("slip-listen-{app_name}-{idx}")
+        } else {
+            format!("slip-{app_name}-{idx}")
+        };
 
         let _span = tracing::info_span!(
             "reconcile_route",
-            app = %route.app_name,
+            app = %app_name,
             route_id = %route_id,
         );
 
-        match reconcile_route_with_retry(caddy, route, backoff).await {
+        match reconcile_route_with_retry(caddy, app_name, *idx, route, backoff).await {
             Ok(()) => {
                 summary.routes_ok += 1;
             }
             Err(err) => {
                 tracing::warn!(
-                    app = %route.app_name,
+                    app = %app_name,
                     route_id = %route_id,
                     error = %err,
                     "route reconcile failed after retries"
                 );
                 summary.routes_failed += 1;
                 summary.failures.push(RouteFailure {
-                    app: route.app_name.clone(),
+                    app: app_name.clone(),
                     route_id,
                     error: err,
                 });
@@ -314,21 +395,18 @@ pub async fn reconcile_app_routes(
     summary
 }
 
-/// Re-apply a single route with exponential backoff retry.
+/// Re-apply a single route at slot `index` with exponential backoff retry.
 ///
 /// Uses `backon`'s `Retryable` trait on an async closure that calls
-/// `set_routes`. Returns `Err(String)` after all retries are exhausted.
+/// `set_route_at`. Returns `Err(String)` after all retries are exhausted.
 async fn reconcile_route_with_retry(
     caddy: &CaddyClient,
-    route: &RouteInfo,
+    app_name: &str,
+    index: usize,
+    route: &Route,
     backoff: &ExponentialBuilder,
 ) -> Result<(), String> {
-    let routes = vec![Route {
-        hostname: route.domain.clone(),
-        port: route.port,
-    }];
-    let app_name = route.app_name.clone();
-    let result = (|| async { caddy.set_routes(&app_name, &routes).await })
+    let result = (|| async { caddy.set_route_at(app_name, index, route).await })
         .retry(*backoff)
         .await;
     match result {
@@ -362,7 +440,16 @@ async fn reconcile_app_tls(
         };
 
         for route in config.routing.effective_routes() {
-            let host = &route.hostname;
+            // Loopback `listen` routes are plaintext HTTP; skip TLS policies.
+            if route.listen.is_some() {
+                continue;
+            }
+            let Some(ref host) = route.hostname else {
+                continue;
+            };
+            if host.is_empty() {
+                continue;
+            }
             // Route-level tls override > routing-level tls > None (classify).
             let explicit = route.tls.or(config.routing.tls);
             let decision = crate::caddy::resolve_route_tls(host, explicit);
@@ -522,6 +609,7 @@ mod tests {
             },
             routing: RoutingConfig {
                 domain: Some(domain.to_string()),
+                listen: None,
                 port: Some(80),
                 routes: vec![],
                 tls: None,
@@ -570,17 +658,26 @@ mod tests {
             State(s): State<MockState>,
         ) -> (StatusCode, axum::Json<serde_json::Value>) {
             let map = s.lock().await;
+            let mut servers = serde_json::Map::new();
             if let Some(server) = map.get("__server__") {
+                servers.insert("slip".to_string(), server.clone());
+            }
+            for (k, v) in map.iter() {
+                if let Some(name) = k.strip_prefix("srv:") {
+                    servers.insert(name.to_string(), v.clone());
+                }
+            }
+            if servers.is_empty() {
                 (
                     StatusCode::OK,
-                    axum::Json(serde_json::json!({
-                        "apps": {"http": {"servers": {"slip": server}}}
-                    })),
+                    axum::Json(serde_json::json!({"admin": {"listen": "localhost:2019"}})),
                 )
             } else {
                 (
                     StatusCode::OK,
-                    axum::Json(serde_json::json!({"admin": {"listen": "localhost:2019"}})),
+                    axum::Json(serde_json::json!({
+                        "apps": {"http": {"servers": servers}}
+                    })),
                 )
             }
         }
@@ -589,12 +686,68 @@ mod tests {
             State(s): State<MockState>,
             axum::Json(body): axum::Json<serde_json::Value>,
         ) -> StatusCode {
-            if let Some(server) = body.pointer("/apps/http/servers/slip") {
-                s.lock()
-                    .await
-                    .insert("__server__".to_string(), server.clone());
+            if let Some(servers) = body
+                .pointer("/apps/http/servers")
+                .and_then(|v| v.as_object())
+            {
+                let mut map = s.lock().await;
+                for (name, val) in servers {
+                    let key = if name == "slip" {
+                        "__server__".to_string()
+                    } else {
+                        format!("srv:{name}")
+                    };
+                    map.insert(key, val.clone());
+                }
             }
             StatusCode::OK
+        }
+
+        async fn mock_get_named_server(
+            State(s): State<MockState>,
+            Path(name): Path<String>,
+        ) -> (StatusCode, axum::Json<serde_json::Value>) {
+            let key = if name == "slip" {
+                "__server__".to_string()
+            } else {
+                format!("srv:{name}")
+            };
+            let map = s.lock().await;
+            if let Some(v) = map.get(&key) {
+                (StatusCode::OK, axum::Json(v.clone()))
+            } else {
+                (StatusCode::NOT_FOUND, axum::Json(serde_json::json!(null)))
+            }
+        }
+
+        async fn mock_upsert_named_server(
+            State(s): State<MockState>,
+            Path(name): Path<String>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> StatusCode {
+            let key = if name == "slip" {
+                "__server__".to_string()
+            } else {
+                format!("srv:{name}")
+            };
+            s.lock().await.insert(key, body);
+            StatusCode::OK
+        }
+
+        async fn mock_delete_named_server(
+            State(s): State<MockState>,
+            Path(name): Path<String>,
+        ) -> StatusCode {
+            let key = if name == "slip" {
+                "__server__".to_string()
+            } else {
+                format!("srv:{name}")
+            };
+            if s.lock().await.remove(&key).is_some() {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
         }
 
         async fn mock_create_server(
@@ -628,6 +781,10 @@ mod tests {
             let mut map = s.lock().await;
             if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(id.clone()) {
                 e.insert(body);
+                return StatusCode::OK;
+            }
+            if let Some(srv) = map.get_mut(&format!("srv:{id}")) {
+                srv["routes"] = serde_json::json!([body]);
                 return StatusCode::OK;
             }
             // Element-scoped PATCH on TLS policies by @id.
@@ -745,6 +902,13 @@ mod tests {
             .route(
                 "/config/apps/http/servers/slip",
                 get(mock_get_server).post(mock_create_server),
+            )
+            .route(
+                "/config/apps/http/servers/{name}",
+                get(mock_get_named_server)
+                    .put(mock_upsert_named_server)
+                    .patch(mock_upsert_named_server)
+                    .delete(mock_delete_named_server),
             )
             .route(
                 "/config/apps/http/servers/slip/routes",
@@ -1358,6 +1522,99 @@ mod tests {
         assert!(
             after_2[1].get("issuers").is_none(),
             "Tailscale policy still has no issuers after cycle 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_loopback_routes_preserves_indices_and_skips_tls_and_443_bootstrap() {
+        let (port, mock_state) = start_mock_caddy().await;
+        let caddy = CaddyClient::new(format!("http://127.0.0.1:{port}"));
+
+        let mut cfg = app_config("unused");
+        cfg.app.name = "loopapp".to_string();
+        cfg.routing = crate::config::RoutingConfig {
+            domain: None,
+            listen: None,
+            port: None,
+            routes: vec![
+                crate::config::RouteEntry {
+                    hostname: None,
+                    listen: Some("127.0.0.1:14889".to_string()),
+                    port: Some(3000),
+                    tls: None,
+                },
+                crate::config::RouteEntry {
+                    hostname: None,
+                    listen: Some("[::1]:14890".to_string()),
+                    port: Some(3001),
+                    tls: None,
+                },
+            ],
+            tls: None,
+        };
+        let mut apps = HashMap::new();
+        apps.insert("loopapp".to_string(), cfg);
+
+        let mut app_states = HashMap::new();
+        app_states.insert(
+            "loopapp".to_string(),
+            AppRuntimeState {
+                status: AppStatus::Running,
+                current_port: Some(41000),
+                current_routes: vec![
+                    crate::deploy::RouteState {
+                        hostname: String::new(),
+                        listen: Some("127.0.0.1:14889".to_string()),
+                        port: 41000,
+                    },
+                    crate::deploy::RouteState {
+                        hostname: String::new(),
+                        listen: Some("[::1]:14890".to_string()),
+                        port: 41001,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+
+        let ctx = ReconcileContext {
+            caddy,
+            app_states,
+            apps,
+            preview: None,
+            caddy_tls: None,
+            deploy: None,
+            listen_addr: "127.0.0.1:7890".to_string(),
+            acme_email: None,
+            acme_ca: None,
+            services: None,
+        };
+
+        let summary = reconcile_tick(&ctx, &default_backoff()).await;
+        assert_eq!(summary.routes_total, 2);
+        assert_eq!(summary.routes_ok, 2);
+        assert_eq!(summary.routes_failed, 0);
+
+        let map = mock_state.lock().await;
+        assert!(
+            !map.contains_key("__server__"),
+            "reconcile must skip :443 bootstrap when only loopback routes exist"
+        );
+        assert!(
+            !map.contains_key("__tls_policies__"),
+            "reconcile_app_tls must never emit TLS policies for loopback routes"
+        );
+        assert_eq!(
+            map["srv:slip-listen-loopapp-0"]["listen"],
+            serde_json::json!(["127.0.0.1:14889"])
+        );
+        assert_eq!(
+            map["srv:slip-listen-loopapp-0"]["automatic_https"]["disable"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            map["srv:slip-listen-loopapp-1"]["listen"],
+            serde_json::json!(["[::1]:14890"])
         );
     }
 }

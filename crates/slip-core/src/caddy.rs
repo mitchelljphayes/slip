@@ -3,15 +3,42 @@
 use crate::config::{CaddyTlsConfig, NON_PUBLIC_TLDS, TlsStrategy, is_ts_net_host};
 use crate::error::CaddyError;
 use serde_json::{Value, json};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
 /// A single route to be registered with the reverse proxy.
-#[derive(Debug, Clone)]
+///
+/// Represents either a hostname route on the `:443` `slip` server (`listen: None`)
+/// or a fixed loopback HTTP-only listener (`listen: Some(addr)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
+    /// Hostname for `:443` SNI/Host routing (empty when `listen` is `Some`).
     pub hostname: String,
+    /// Fixed loopback HTTP-only listener address (e.g. `127.0.0.1:14889`).
+    pub listen: Option<SocketAddr>,
+    /// Upstream localhost port of the running container.
     pub port: u16,
+}
+
+impl Route {
+    /// Construct a hostname route served on the `:443` `slip` server.
+    pub fn hostname(hostname: impl Into<String>, port: u16) -> Self {
+        Self {
+            hostname: hostname.into(),
+            listen: None,
+            port,
+        }
+    }
+
+    /// Construct a loopback HTTP-only listener route (`automatic_https` disabled).
+    pub fn listen(addr: SocketAddr, port: u16) -> Self {
+        Self {
+            hostname: String::new(),
+            listen: Some(addr),
+            port,
+        }
+    }
 }
 
 // ─── Pure TLS policy builder ───────────────────────────────────────────────────
@@ -379,6 +406,15 @@ pub trait ReverseProxy: Send + Sync {
         app_name: &'a str,
         route_count: usize,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CaddyError>> + Send + 'a>>;
+
+    /// Remove route slots in `start..end` for an app (both `:443` hostname
+    /// routes and loopback `slip-listen-*` servers).
+    fn remove_route_range<'a>(
+        &'a self,
+        app_name: &'a str,
+        start: usize,
+        end: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CaddyError>> + Send + 'a>>;
 }
 
 impl ReverseProxy for CaddyClient {
@@ -392,10 +428,7 @@ impl ReverseProxy for CaddyClient {
         let app_name = app_name.to_string();
         let domain = domain.to_string();
         Box::pin(async move {
-            let routes = vec![Route {
-                hostname: domain,
-                port: upstream_port,
-            }];
+            let routes = vec![Route::hostname(domain, upstream_port)];
             CaddyClient::set_routes(self, &app_name, &routes).await
         })
     }
@@ -429,12 +462,25 @@ impl ReverseProxy for CaddyClient {
         let app_name = app_name.to_string();
         Box::pin(async move { CaddyClient::remove_routes(self, &app_name, route_count).await })
     }
+
+    fn remove_route_range<'a>(
+        &'a self,
+        app_name: &'a str,
+        start: usize,
+        end: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CaddyError>> + Send + 'a>>
+    {
+        let app_name = app_name.to_string();
+        Box::pin(async move { CaddyClient::remove_route_range(self, &app_name, start, end).await })
+    }
 }
 
 /// Info needed to reconcile a single app's route.
+#[derive(Debug, Clone)]
 pub struct RouteInfo {
     pub app_name: String,
     pub domain: String,
+    pub listen: Option<SocketAddr>,
     pub port: u16,
 }
 
@@ -443,6 +489,9 @@ pub struct RouteInfo {
 pub struct CaddyClient {
     client: reqwest::Client,
     base_url: String,
+    /// Serializes read-modify-write `POST /load` mutations (bootstrap and fresh
+    /// loopback server creation) so concurrent deploys cannot clobber each other.
+    load_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CaddyClient {
@@ -459,6 +508,7 @@ impl CaddyClient {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             base_url,
+            load_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -492,6 +542,7 @@ impl CaddyClient {
     /// conflicting server and the remedy, instead of crash-looping on a
     /// rejected `POST /load`.
     pub async fn bootstrap(&self) -> Result<(), CaddyError> {
+        let _guard = self.load_lock.lock().await;
         // Fetch the current full config.
         let cfg_url = format!("{}/config/", self.base_url);
         let resp = self.client.get(&cfg_url).send().await?;
@@ -899,59 +950,412 @@ impl CaddyClient {
         domain: &str,
         upstream_port: u16,
     ) -> Result<(), CaddyError> {
-        let routes = vec![Route {
-            hostname: domain.to_string(),
-            port: upstream_port,
-        }];
+        let routes = vec![Route::hostname(domain, upstream_port)];
         self.set_routes(app_name, &routes).await
     }
 
     /// Create or update multiple routes for an app.
     ///
-    /// Each route gets a unique `@id = "slip-{app_name}-{index}"`.
+    /// Each hostname route gets `@id = "slip-{app_name}-{index}"` on the `:443`
+    /// `slip` server. Each loopback `listen` route gets a dedicated HTTP-only
+    /// server `slip-listen-{app_name}-{index}` with route `@id = "slip-listen-{app_name}-{index}"`.
     pub async fn set_routes(&self, app_name: &str, routes: &[Route]) -> Result<(), CaddyError> {
         for (i, route) in routes.iter().enumerate() {
-            let route_id = format!("slip-{app_name}-{i}");
-            let route_body = json!({
-                "@id": route_id,
-                "match": [{"host": [route.hostname]}],
-                "handle": [{
-                    "handler": "subroute",
-                    "routes": [{
-                        "handle": [{
-                            "handler": "reverse_proxy",
-                            "upstreams": [{"dial": format!("localhost:{}", route.port)}]
-                        }]
-                    }]
-                }],
-                "terminal": true
-            });
+            self.set_route_at(app_name, i, route).await?;
+        }
+        Ok(())
+    }
 
-            // Try to update an existing route via @id.
-            let patch_url = format!("{}/id/{route_id}", self.base_url);
+    /// Create or update a single route at a specific slot `index` for an app.
+    pub async fn set_route_at(
+        &self,
+        app_name: &str,
+        index: usize,
+        route: &Route,
+    ) -> Result<(), CaddyError> {
+        if let Some(listen_addr) = route.listen {
+            self.set_loopback_route(app_name, index, listen_addr, route.port)
+                .await?;
+            // If this slot previously had a :443 hostname route, remove it so
+            // switching domain -> listen leaves no stale route behind.
+            let stale_id = format!("slip-{app_name}-{index}");
+            let stale_url = format!("{}/id/{stale_id}", self.base_url);
+            match self.client.delete(&stale_url).send().await {
+                Ok(resp)
+                    if resp.status().is_success()
+                        || resp.status() == reqwest::StatusCode::NOT_FOUND => {}
+                Ok(resp) => {
+                    tracing::warn!(
+                        app = %app_name,
+                        route_id = %stale_id,
+                        status = %resp.status(),
+                        "failed to clean up stale hostname route after loopback update"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        app = %app_name,
+                        route_id = %stale_id,
+                        error = %e,
+                        "failed to clean up stale hostname route after loopback update"
+                    );
+                }
+            }
+            Ok(())
+        } else {
+            self.set_hostname_route(app_name, index, &route.hostname, route.port)
+                .await?;
+            // If this slot previously had a loopback server, remove it so
+            // switching listen -> domain leaves no stale listener behind.
+            if let Err(e) = self.delete_loopback_server_if_exists(app_name, index).await {
+                tracing::warn!(
+                    app = %app_name,
+                    slot = index,
+                    error = %e,
+                    "failed to clean up stale loopback server after hostname update"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Create or update a `:443` hostname route on the `slip` server.
+    async fn set_hostname_route(
+        &self,
+        app_name: &str,
+        index: usize,
+        hostname: &str,
+        upstream_port: u16,
+    ) -> Result<(), CaddyError> {
+        let route_id = format!("slip-{app_name}-{index}");
+        let route_body = json!({
+            "@id": route_id,
+            "match": [{"host": [hostname]}],
+            "handle": [{
+                "handler": "subroute",
+                "routes": [{
+                    "handle": [{
+                        "handler": "reverse_proxy",
+                        "upstreams": [{"dial": format!("localhost:{upstream_port}")}]
+                    }]
+                }]
+            }],
+            "terminal": true
+        });
+
+        // Try to update an existing route via @id.
+        let patch_url = format!("{}/id/{route_id}", self.base_url);
+        let patch_resp = self
+            .client
+            .patch(&patch_url)
+            .json(&route_body)
+            .send()
+            .await?;
+        if patch_resp.status().is_success() {
+            return Ok(());
+        }
+
+        // Route didn't exist, append it to the `slip` server.
+        let post_url = format!("{}/config/apps/http/servers/slip/routes", self.base_url);
+        let post_resp = self.client.post(&post_url).json(&route_body).send().await?;
+        if post_resp.status().is_success() {
+            return Ok(());
+        }
+
+        // If `slipd` started with only loopback apps (skipping :443 bootstrap),
+        // the `slip` server may not exist yet when the first hostname app is
+        // deployed. Lazily bootstrap and retry once on missing-path errors.
+        let status = post_resp.status();
+        if status == reqwest::StatusCode::BAD_REQUEST
+            || status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        {
+            let slip_srv_url = format!("{}/config/apps/http/servers/slip", self.base_url);
+            let srv_exists = match self.client.get(&slip_srv_url).send().await {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Value>()
+                    .await
+                    .map(|v| v.is_object())
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if !srv_exists {
+                self.bootstrap().await?;
+                let retry_resp = self.client.post(&post_url).json(&route_body).send().await?;
+                if retry_resp.status().is_success() {
+                    return Ok(());
+                }
+                let retry_status = retry_resp.status();
+                let text = retry_resp.text().await.unwrap_or_default();
+                return Err(CaddyError::RouteUpdateFailed(format!(
+                    "POST {post_url} returned {retry_status}: {text}"
+                )));
+            }
+        }
+
+        let text = post_resp.text().await.unwrap_or_default();
+        Err(CaddyError::RouteUpdateFailed(format!(
+            "POST {post_url} returned {status}: {text}"
+        )))
+    }
+
+    /// Create or update a dedicated loopback HTTP-only Caddy server
+    /// (`slip-listen-{app_name}-{index}`) with `automatic_https` disabled.
+    ///
+    /// On blue-green deploys where the listen address is unchanged, updates
+    /// only the route via `PATCH /id/slip-listen-{app_name}-{index}` for a
+    /// zero-downtime upstream swap. When creating a new server or changing the
+    /// listen address, checks all existing Caddy servers for a foreign listener
+    /// conflict and returns [`CaddyError::ListenerConflict`] before mutating.
+    async fn set_loopback_route(
+        &self,
+        app_name: &str,
+        index: usize,
+        listen_addr: SocketAddr,
+        upstream_port: u16,
+    ) -> Result<(), CaddyError> {
+        // Defense-in-depth: never expose a plaintext HTTP listener on a
+        // non-loopback interface or zero port even if a caller skips config validation.
+        if !listen_addr.ip().is_loopback() || listen_addr.port() == 0 {
+            return Err(CaddyError::RouteUpdateFailed(format!(
+                "refusing to bind non-loopback or zero-port address '{listen_addr}' on HTTP-only listener"
+            )));
+        }
+
+        let server_name = format!("slip-listen-{app_name}-{index}");
+        let listen_str = listen_addr.to_string();
+        let route_body = json!({
+            "@id": server_name,
+            "handle": [{
+                "handler": "reverse_proxy",
+                "upstreams": [{"dial": format!("localhost:{upstream_port}")}]
+            }],
+            "terminal": true
+        });
+        let server_body = json!({
+            "listen": [listen_str],
+            "automatic_https": { "disable": true },
+            "routes": [route_body]
+        });
+
+        // 1. Fast path: if our loopback server already exists on the same address,
+        // swap only the route upstream in place via PATCH /id/{server_name}.
+        let server_url = format!("{}/config/apps/http/servers/{server_name}", self.base_url);
+        let existing_server: Option<Value> = match self.client.get(&server_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                resp.json::<Value>().await.ok().filter(|v| v.is_object())
+            }
+            Ok(_) => None,
+            Err(e) => return Err(CaddyError::Http(e)),
+        };
+
+        if let Some(existing) = existing_server {
+            let listen_matches = existing
+                .get("listen")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.len() == 1
+                        && arr[0].as_str().and_then(|s| s.parse::<SocketAddr>().ok())
+                            == Some(listen_addr)
+                });
+
+            if listen_matches {
+                let patch_url = format!("{}/id/{server_name}", self.base_url);
+                let patch_resp = self
+                    .client
+                    .patch(&patch_url)
+                    .json(&route_body)
+                    .send()
+                    .await?;
+                if patch_resp.status().is_success() {
+                    return Ok(());
+                }
+            } else {
+                // Listen address changed: check foreign servers for conflicts first.
+                let config = self.fetch_full_config().await?;
+                check_loopback_listener_conflict(&config, &server_name, listen_addr)?;
+            }
+
+            // Replace our server object in place (listen addr changed or route @id missing).
+            let patch_srv_resp = self
+                .client
+                .patch(&server_url)
+                .json(&server_body)
+                .send()
+                .await?;
+            if patch_srv_resp.status().is_success() {
+                return Ok(());
+            }
+            let status = patch_srv_resp.status();
+            let text = patch_srv_resp.text().await.unwrap_or_default();
+            return Err(CaddyError::RouteUpdateFailed(format!(
+                "PATCH {server_url} returned {status}: {text}"
+            )));
+        }
+
+        // 2. Create path: serialize config read-modify-write so concurrent deploys
+        // on a fresh Caddy cannot clobber each other via POST /load.
+        let _load_guard = self.load_lock.lock().await;
+        let mut config = self.fetch_full_config().await?;
+        check_loopback_listener_conflict(&config, &server_name, listen_addr)?;
+
+        // If another task created this exact server while we waited on load_lock,
+        // update it in place instead of issuing POST /load.
+        if config
+            .pointer(&format!("/apps/http/servers/{server_name}"))
+            .is_some()
+        {
             let patch_resp = self
                 .client
-                .patch(&patch_url)
-                .json(&route_body)
+                .patch(&server_url)
+                .json(&server_body)
                 .send()
                 .await?;
             if patch_resp.status().is_success() {
-                continue;
+                return Ok(());
             }
-
-            // Route didn't exist, append it.
-            let post_url = format!("{}/config/apps/http/servers/slip/routes", self.base_url);
-            let post_resp = self.client.post(&post_url).json(&route_body).send().await?;
-            if post_resp.status().is_success() {
-                continue;
-            }
-            let status = post_resp.status();
-            let text = post_resp.text().await.unwrap_or_default();
+            let status = patch_resp.status();
+            let text = patch_resp.text().await.unwrap_or_default();
             return Err(CaddyError::RouteUpdateFailed(format!(
-                "POST {post_url} returned {status}: {text}"
+                "PATCH {server_url} returned {status}: {text}"
             )));
         }
-        Ok(())
+
+        // 3. Create the server without clobbering any existing servers or admin config.
+        if config
+            .pointer("/apps/http/servers")
+            .and_then(|v| v.as_object())
+            .is_some()
+        {
+            let put_resp = self
+                .client
+                .put(&server_url)
+                .json(&server_body)
+                .send()
+                .await?;
+            if put_resp.status().is_success() {
+                return Ok(());
+            }
+            if put_resp.status() == reqwest::StatusCode::CONFLICT {
+                let patch_resp = self
+                    .client
+                    .patch(&server_url)
+                    .json(&server_body)
+                    .send()
+                    .await?;
+                if patch_resp.status().is_success() {
+                    return Ok(());
+                }
+                let status = patch_resp.status();
+                let text = patch_resp.text().await.unwrap_or_default();
+                return Err(CaddyError::RouteUpdateFailed(format!(
+                    "PATCH {server_url} returned {status}: {text}"
+                )));
+            }
+            let status = put_resp.status();
+            let text = put_resp.text().await.unwrap_or_default();
+            return Err(CaddyError::RouteUpdateFailed(format!(
+                "PUT {server_url} returned {status}: {text}"
+            )));
+        }
+
+        // Fresh Caddy without `apps.http.servers`: merge into config and POST /load.
+        if !config.is_object() {
+            config = json!({});
+        }
+        let root = config.as_object_mut().expect("config is an object");
+        let apps = root.entry("apps").or_insert_with(|| json!({}));
+        if !apps.is_object() {
+            *apps = json!({});
+        }
+        let http = apps
+            .as_object_mut()
+            .expect("apps is an object")
+            .entry("http")
+            .or_insert_with(|| json!({}));
+        if !http.is_object() {
+            *http = json!({});
+        }
+        let servers = http
+            .as_object_mut()
+            .expect("http is an object")
+            .entry("servers")
+            .or_insert_with(|| json!({}));
+        if !servers.is_object() {
+            *servers = json!({});
+        }
+        servers
+            .as_object_mut()
+            .expect("servers is an object")
+            .insert(server_name, server_body);
+
+        let load_url = format!("{}/load", self.base_url);
+        let load_resp = self.client.post(&load_url).json(&config).send().await?;
+        if load_resp.status().is_success() {
+            Ok(())
+        } else {
+            let status = load_resp.status();
+            let text = load_resp.text().await.unwrap_or_default();
+            Err(CaddyError::RouteUpdateFailed(format!(
+                "POST {load_url} returned {status}: {text}"
+            )))
+        }
+    }
+
+    /// Fetch `/config/` strictly: fail closed on any non-2xx status or invalid
+    /// JSON so a transient admin API error can never trigger a destructive
+    /// `POST /load` with an empty object. Only a genuine `200 OK` returning JSON
+    /// `null` (freshly started Caddy) or a JSON object is accepted.
+    async fn fetch_full_config(&self) -> Result<Value, CaddyError> {
+        let cfg_url = format!("{}/config/", self.base_url);
+        let resp = self.client.get(&cfg_url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CaddyError::RouteUpdateFailed(format!(
+                "GET {cfg_url} returned {status}: {text}"
+            )));
+        }
+        let val: Value = resp.json().await.map_err(|e| {
+            CaddyError::RouteUpdateFailed(format!("failed to parse GET {cfg_url} JSON: {e}"))
+        })?;
+        if val.is_object() || val.is_null() {
+            Ok(val)
+        } else {
+            Err(CaddyError::RouteUpdateFailed(format!(
+                "GET {cfg_url} returned unexpected JSON type (expected object or null)"
+            )))
+        }
+    }
+
+    async fn delete_loopback_server_if_exists(
+        &self,
+        app_name: &str,
+        index: usize,
+    ) -> Result<(), CaddyError> {
+        let server_name = format!("slip-listen-{app_name}-{index}");
+        let server_url = format!("{}/config/apps/http/servers/{server_name}", self.base_url);
+        let exists = match self.client.get(&server_url).send().await {
+            Ok(r) if r.status().is_success() => r
+                .json::<Value>()
+                .await
+                .map(|v| v.is_object())
+                .unwrap_or(false),
+            Ok(_) => false,
+            Err(e) => return Err(CaddyError::Http(e)),
+        };
+        if !exists {
+            return Ok(());
+        }
+        let del_resp = self.client.delete(&server_url).send().await?;
+        if del_resp.status().is_success() || del_resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let status = del_resp.status();
+        let text = del_resp.text().await.unwrap_or_default();
+        Err(CaddyError::RouteUpdateFailed(format!(
+            "DELETE {server_url} returned {status}: {text}"
+        )))
     }
 
     /// Remove the reverse-proxy route for an app.
@@ -961,42 +1365,59 @@ impl CaddyClient {
         self.remove_routes(app_name, 1).await
     }
 
-    /// Remove all routes for an app.
+    /// Remove all routes for an app (`0..route_count`).
     ///
-    /// Iterates from `0..route_count` and DELETE `/id/slip-{app_name}-{index}`.
+    /// Removes both `/id/slip-{app_name}-{index}` and
+    /// `/config/apps/http/servers/slip-listen-{app_name}-{index}` (if present).
     /// A 404 for any individual route is treated as success (idempotent).
     pub async fn remove_routes(
         &self,
         app_name: &str,
         route_count: usize,
     ) -> Result<(), CaddyError> {
-        for i in 0..route_count {
+        self.remove_route_range(app_name, 0, route_count).await
+    }
+
+    /// Remove route slots in `start..end` for an app.
+    pub async fn remove_route_range(
+        &self,
+        app_name: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<(), CaddyError> {
+        for i in start..end {
             let route_id = format!("slip-{app_name}-{i}");
             let url = format!("{}/id/{route_id}", self.base_url);
             let resp = self.client.delete(&url).send().await?;
 
-            if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
-                continue;
+            if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(CaddyError::RouteUpdateFailed(format!(
+                    "DELETE {url} returned {status}: {text}"
+                )));
             }
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(CaddyError::RouteUpdateFailed(format!(
-                "DELETE {url} returned {status}: {text}"
-            )));
+
+            self.delete_loopback_server_if_exists(app_name, i).await?;
         }
         Ok(())
     }
 
     /// Reconcile all routes from a slice of `RouteInfo`.
     ///
-    /// Calls `set_routes` for every entry. Returns the first error encountered.
+    /// Tracks per-app route indices so multi-route apps keep distinct slots.
+    /// Returns the first error encountered.
     pub async fn reconcile(&self, routes: &[RouteInfo]) -> Result<(), CaddyError> {
+        let mut indices: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for route in routes {
-            let r = vec![Route {
+            let idx = indices.entry(route.app_name.as_str()).or_insert(0);
+            let r = Route {
                 hostname: route.domain.clone(),
+                listen: route.listen,
                 port: route.port,
-            }];
-            self.set_routes(&route.app_name, &r).await?;
+            };
+            self.set_route_at(&route.app_name, *idx, &r).await?;
+            *idx += 1;
         }
         Ok(())
     }
@@ -1503,6 +1924,87 @@ impl CaddyClient {
         }
         Ok(())
     }
+}
+
+/// Check whether a Caddy server's `listen` string conflicts with `target`.
+///
+/// Recognizes optional Caddy network prefixes (`tcp/`, `tcp4/`, `tcp6/`; non-TCP
+/// schemes like `udp/` or `unix/` never conflict), `localhost:<port>`, wildcard
+/// `:<port>`, exact `SocketAddr` matches, and unspecified `0.0.0.0`/`[::]` binds.
+fn caddy_listener_conflicts(existing: &str, target: SocketAddr) -> bool {
+    let (addr_part, v4_only) = if let Some((proto, rest)) = existing.split_once('/') {
+        match proto {
+            "tcp" => (rest, None),
+            "tcp4" => (rest, Some(true)),
+            "tcp6" => (rest, Some(false)),
+            _ => return false,
+        }
+    } else {
+        (existing, None)
+    };
+
+    if let Some(is_v4_only) = v4_only
+        && is_v4_only != target.is_ipv4()
+    {
+        return false;
+    }
+
+    if addr_part == target.to_string() {
+        return true;
+    }
+
+    if let Some(port_str) = addr_part.strip_prefix(':') {
+        return port_str.parse::<u16>().ok() == Some(target.port());
+    }
+
+    if let Some((host, port_str)) = addr_part.rsplit_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+    {
+        return port_str.parse::<u16>().ok() == Some(target.port());
+    }
+
+    if let Ok(existing_addr) = addr_part.parse::<SocketAddr>() {
+        if existing_addr == target {
+            return true;
+        }
+        if existing_addr.port() == target.port() && existing_addr.ip().is_unspecified() {
+            return existing_addr.is_ipv4() == target.is_ipv4()
+                || (existing_addr.is_ipv6() && v4_only.is_none());
+        }
+    }
+
+    false
+}
+
+/// Scan a full Caddy config for any server other than `own_server` that already
+/// claims a listener conflicting with `target`.
+fn check_loopback_listener_conflict(
+    config: &Value,
+    own_server: &str,
+    target: SocketAddr,
+) -> Result<(), CaddyError> {
+    if let Some(servers) = config
+        .pointer("/apps/http/servers")
+        .and_then(|v| v.as_object())
+    {
+        for (name, server) in servers {
+            if name == own_server {
+                continue;
+            }
+            if let Some(listen) = server.get("listen").and_then(|v| v.as_array())
+                && listen
+                    .iter()
+                    .filter_map(|l| l.as_str())
+                    .any(|l| caddy_listener_conflicts(l, target))
+            {
+                return Err(CaddyError::ListenerConflict {
+                    server: name.clone(),
+                    listener: target.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Derive a stable Caddy `@id` for a TLS automation policy.
@@ -2069,16 +2571,19 @@ mod tests {
             RouteInfo {
                 app_name: "app-one".to_string(),
                 domain: "one.example.com".to_string(),
+                listen: None,
                 port: 8001,
             },
             RouteInfo {
                 app_name: "app-two".to_string(),
                 domain: "two.example.com".to_string(),
+                listen: None,
                 port: 8002,
             },
             RouteInfo {
                 app_name: "app-three".to_string(),
                 domain: "three.example.com".to_string(),
+                listen: None,
                 port: 8003,
             },
         ];
@@ -2113,14 +2618,8 @@ mod tests {
         let client = CaddyClient::new(format!("http://127.0.0.1:{port}"));
 
         let routes = vec![
-            Route {
-                hostname: "api.example.com".to_string(),
-                port: 3000,
-            },
-            Route {
-                hostname: "admin.example.com".to_string(),
-                port: 3001,
-            },
+            Route::hostname("api.example.com", 3000),
+            Route::hostname("admin.example.com", 3001),
         ];
 
         client
@@ -2167,14 +2666,8 @@ mod tests {
         );
 
         let routes = vec![
-            Route {
-                hostname: "api.example.com".to_string(),
-                port: 3000,
-            },
-            Route {
-                hostname: "admin.example.com".to_string(),
-                port: 3001,
-            },
+            Route::hostname("api.example.com", 3000),
+            Route::hostname("admin.example.com", 3001),
         ];
 
         client
@@ -2255,11 +2748,13 @@ mod tests {
             RouteInfo {
                 app_name: "app-one".to_string(),
                 domain: "one.example.com".to_string(),
+                listen: None,
                 port: 8001,
             },
             RouteInfo {
                 app_name: "app-two".to_string(),
                 domain: "two.example.com".to_string(),
+                listen: None,
                 port: 8002,
             },
         ];
@@ -4184,5 +4679,315 @@ mod tests {
             redacted, input,
             "short strings without token patterns should pass through"
         );
+    }
+
+    // ── Loopback listener unit tests (non-ignored) ───────────────────────────
+
+    #[test]
+    fn caddy_listener_conflicts_matrix() {
+        let v4: SocketAddr = "127.0.0.1:14889".parse().unwrap();
+        let v6: SocketAddr = "[::1]:14889".parse().unwrap();
+
+        // Exact & TCP prefix matches.
+        assert!(caddy_listener_conflicts("127.0.0.1:14889", v4));
+        assert!(caddy_listener_conflicts("tcp/127.0.0.1:14889", v4));
+        assert!(caddy_listener_conflicts("tcp4/127.0.0.1:14889", v4));
+        assert!(!caddy_listener_conflicts("tcp6/127.0.0.1:14889", v4));
+        assert!(caddy_listener_conflicts("[::1]:14889", v6));
+        assert!(caddy_listener_conflicts("[0:0:0:0:0:0:0:1]:14889", v6));
+        assert!(caddy_listener_conflicts("tcp6/[::1]:14889", v6));
+        assert!(!caddy_listener_conflicts("tcp4/[::1]:14889", v6));
+
+        // Non-TCP protocols never conflict.
+        assert!(!caddy_listener_conflicts("udp/127.0.0.1:14889", v4));
+        assert!(!caddy_listener_conflicts("unix//run/app.sock", v4));
+
+        // Localhost and wildcard shorthands.
+        assert!(caddy_listener_conflicts("localhost:14889", v4));
+        assert!(caddy_listener_conflicts("localhost:14889", v6));
+        assert!(caddy_listener_conflicts("tcp/localhost:14889", v4));
+        assert!(caddy_listener_conflicts(":14889", v4));
+        assert!(caddy_listener_conflicts(":14889", v6));
+        assert!(caddy_listener_conflicts("tcp4/:14889", v4));
+        assert!(!caddy_listener_conflicts("tcp4/:14889", v6));
+        assert!(!caddy_listener_conflicts("tcp6/:14889", v4));
+        assert!(caddy_listener_conflicts("tcp6/:14889", v6));
+
+        // Unspecified IPv4 / IPv6.
+        assert!(caddy_listener_conflicts("0.0.0.0:14889", v4));
+        assert!(!caddy_listener_conflicts("0.0.0.0:14889", v6));
+        assert!(caddy_listener_conflicts("[::]:14889", v6));
+        assert!(caddy_listener_conflicts("[::]:14889", v4));
+        assert!(!caddy_listener_conflicts("tcp6/[::]:14889", v4));
+
+        // Different ports or distinct loopback IPs do not conflict.
+        assert!(!caddy_listener_conflicts("127.0.0.1:14890", v4));
+        assert!(!caddy_listener_conflicts("127.0.0.2:14889", v4));
+        assert!(!caddy_listener_conflicts(":14890", v4));
+        assert!(!caddy_listener_conflicts("localhost:14890", v4));
+    }
+
+    async fn start_loopback_mock_caddy() -> (u16, MockState) {
+        async fn get_cfg(State(s): State<MockState>) -> (StatusCode, axum::Json<Value>) {
+            let map = s.lock().await;
+            if map.contains_key("__fail_config_get__") {
+                return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!("boom")));
+            }
+            let mut servers = serde_json::Map::new();
+            for (k, v) in map.iter() {
+                if let Some(name) = k.strip_prefix("srv:") {
+                    servers.insert(name.to_string(), v.clone());
+                }
+            }
+            if servers.is_empty() {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({"admin": {"listen": "localhost:2019"}})),
+                )
+            } else {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "admin": {"listen": "localhost:2019"},
+                        "apps": {"http": {"servers": servers}}
+                    })),
+                )
+            }
+        }
+
+        async fn post_load(
+            State(s): State<MockState>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            let mut map = s.lock().await;
+            record_request(&mut map, "POST /load");
+            if let Some(servers) = body
+                .pointer("/apps/http/servers")
+                .and_then(|v| v.as_object())
+            {
+                for (name, val) in servers {
+                    map.insert(format!("srv:{name}"), val.clone());
+                }
+            }
+            StatusCode::OK
+        }
+
+        async fn get_srv(
+            State(s): State<MockState>,
+            Path(name): Path<String>,
+        ) -> (StatusCode, axum::Json<Value>) {
+            let map = s.lock().await;
+            if let Some(v) = map.get(&format!("srv:{name}")) {
+                (StatusCode::OK, axum::Json(v.clone()))
+            } else {
+                (StatusCode::NOT_FOUND, axum::Json(Value::Null))
+            }
+        }
+
+        async fn put_srv(
+            State(s): State<MockState>,
+            Path(name): Path<String>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            let mut map = s.lock().await;
+            let key = format!("srv:{name}");
+            if map.contains_key(&key) {
+                return StatusCode::CONFLICT;
+            }
+            record_request(&mut map, &format!("PUT /servers/{name}"));
+            map.insert(key, body);
+            StatusCode::OK
+        }
+
+        async fn patch_srv(
+            State(s): State<MockState>,
+            Path(name): Path<String>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            let mut map = s.lock().await;
+            record_request(&mut map, &format!("PATCH /servers/{name}"));
+            map.insert(format!("srv:{name}"), body);
+            StatusCode::OK
+        }
+
+        async fn del_srv(State(s): State<MockState>, Path(name): Path<String>) -> StatusCode {
+            let mut map = s.lock().await;
+            if map.remove(&format!("srv:{name}")).is_some() {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        }
+
+        async fn post_slip_route(
+            State(s): State<MockState>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            let mut map = s.lock().await;
+            if !map.contains_key("srv:slip") {
+                return StatusCode::BAD_REQUEST;
+            }
+            let id = body["@id"].as_str().unwrap_or("unknown").to_string();
+            map.insert(format!("route:{id}"), body);
+            StatusCode::OK
+        }
+
+        async fn patch_id(
+            State(s): State<MockState>,
+            Path(id): Path<String>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            let mut map = s.lock().await;
+            if let Some(srv) = map.get_mut(&format!("srv:{id}")) {
+                srv["routes"] = json!([body]);
+                record_request(&mut map, &format!("PATCH /id/{id}"));
+                return StatusCode::OK;
+            }
+            if let Some(route) = map.get_mut(&format!("route:{id}")) {
+                *route = body;
+                record_request(&mut map, &format!("PATCH /id/{id}"));
+                return StatusCode::OK;
+            }
+            StatusCode::NOT_FOUND
+        }
+
+        async fn del_id(State(s): State<MockState>, Path(id): Path<String>) -> StatusCode {
+            let mut map = s.lock().await;
+            if map.remove(&format!("route:{id}")).is_some() {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        }
+
+        let state: MockState = Arc::new(Mutex::new(HashMap::new()));
+        let app = Router::new()
+            .route("/config/", get(get_cfg))
+            .route("/load", post(post_load))
+            .route(
+                "/config/apps/http/servers/{name}",
+                get(get_srv).put(put_srv).patch(patch_srv).delete(del_srv),
+            )
+            .route(
+                "/config/apps/http/servers/slip/routes",
+                post(post_slip_route),
+            )
+            .route("/id/{id}", patch(patch_id).delete(del_id))
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (port, state)
+    }
+
+    #[tokio::test]
+    async fn loopback_route_lifecycle_swap_conflict_and_guard_unit() {
+        let (port, state) = start_loopback_mock_caddy().await;
+        let client = CaddyClient::new(format!("http://127.0.0.1:{port}"));
+
+        // 1. Defense-in-depth rejects non-loopback and port-0 addresses.
+        let non_loopback: SocketAddr = "0.0.0.0:14889".parse().unwrap();
+        assert!(
+            client
+                .set_routes("bad", &[Route::listen(non_loopback, 3000)])
+                .await
+                .is_err()
+        );
+        let zero_port: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        assert!(
+            client
+                .set_routes("bad", &[Route::listen(zero_port, 3000)])
+                .await
+                .is_err()
+        );
+
+        // 2. GET /config/ 500 must fail closed and NEVER issue POST /load.
+        state
+            .lock()
+            .await
+            .insert("__fail_config_get__".to_string(), json!(true));
+        let addr1: SocketAddr = "127.0.0.1:14889".parse().unwrap();
+        assert!(
+            client
+                .set_routes("app1", &[Route::listen(addr1, 3000)])
+                .await
+                .is_err()
+        );
+        assert!(
+            !request_log(&state).await.iter().any(|r| r == "POST /load"),
+            "failed GET /config/ must never trigger POST /load"
+        );
+        state.lock().await.remove("__fail_config_get__");
+
+        // 3. Create on fresh Caddy uses POST /load; blue-green swap uses PATCH /id.
+        client
+            .set_routes("app1", &[Route::listen(addr1, 3000)])
+            .await
+            .unwrap();
+        client
+            .set_routes("app1", &[Route::listen(addr1, 3001)])
+            .await
+            .unwrap();
+        let log = request_log(&state).await;
+        assert!(log.iter().any(|r| r == "POST /load"));
+        assert!(log.iter().any(|r| r == "PATCH /id/slip-listen-app1-0"));
+        assert_eq!(
+            state.lock().await["srv:slip-listen-app1-0"]["routes"][0]["handle"][0]["upstreams"][0]
+                ["dial"],
+            "localhost:3001"
+        );
+
+        // 4. Listen address change updates server in place via PATCH /servers.
+        let addr2: SocketAddr = "127.0.0.1:14890".parse().unwrap();
+        client
+            .set_routes("app1", &[Route::listen(addr2, 3001)])
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().await["srv:slip-listen-app1-0"]["listen"],
+            json!(["127.0.0.1:14890"])
+        );
+
+        // 5. Foreign listener conflict (with tcp/ prefix) returns ListenerConflict.
+        state.lock().await.insert(
+            "srv:foreign".to_string(),
+            json!({"listen": ["tcp/127.0.0.1:14899"], "routes": []}),
+        );
+        let conflict_addr: SocketAddr = "127.0.0.1:14899".parse().unwrap();
+        let err = client
+            .set_routes("other", &[Route::listen(conflict_addr, 3000)])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CaddyError::ListenerConflict { ref server, .. } if server == "foreign"
+        ));
+        assert!(
+            !err.to_string().contains(":443"),
+            "loopback conflict message must not mention :443: {err}"
+        );
+
+        // 6. Switching listen -> domain lazily bootstraps :443 slip server and
+        // deletes the stale loopback server; switching domain -> listen deletes the :443 route.
+        client
+            .set_routes("app1", &[Route::hostname("app1.example.com", 3002)])
+            .await
+            .unwrap();
+        {
+            let map = state.lock().await;
+            assert!(map.contains_key("srv:slip"));
+            assert!(map.contains_key("route:slip-app1-0"));
+            assert!(!map.contains_key("srv:slip-listen-app1-0"));
+        }
+        client
+            .set_routes("app1", &[Route::listen(addr2, 3003)])
+            .await
+            .unwrap();
+        {
+            let map = state.lock().await;
+            assert!(map.contains_key("srv:slip-listen-app1-0"));
+            assert!(!map.contains_key("route:slip-app1-0"));
+        }
     }
 }

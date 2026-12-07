@@ -216,10 +216,102 @@ pub(crate) fn format_duration(dur: std::time::Duration) -> String {
 }
 
 // ─── App runtime state
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteState {
     pub hostname: String,
+    pub listen: Option<String>,
     pub port: u16,
+}
+
+/// Convert a resolved hostname/listen target and host port into a Caddy `Route`
+/// and matching `RouteState`.
+fn build_caddy_route(
+    hostname: Option<&str>,
+    listen: Option<&str>,
+    host_port: u16,
+) -> Result<(crate::caddy::Route, RouteState), String> {
+    if let Some(listen_str) = listen.filter(|l| !l.is_empty()) {
+        let addr =
+            crate::config::parse_loopback_listen_addr(listen_str).map_err(|e| e.to_string())?;
+        Ok((
+            crate::caddy::Route::listen(addr, host_port),
+            RouteState {
+                hostname: String::new(),
+                listen: Some(addr.to_string()),
+                port: host_port,
+            },
+        ))
+    } else {
+        let host = hostname.unwrap_or_default().to_string();
+        Ok((
+            crate::caddy::Route::hostname(host.clone(), host_port),
+            RouteState {
+                hostname: host,
+                listen: None,
+                port: host_port,
+            },
+        ))
+    }
+}
+
+/// Build the Caddy routes and corresponding `RouteState` list for a container deploy.
+fn build_container_routes(
+    effective_config: &AppConfig,
+    merged: &Option<crate::merge::MergedConfig>,
+    host_port: u16,
+) -> Result<(Vec<crate::caddy::Route>, Vec<RouteState>), String> {
+    let mut caddy_routes = Vec::new();
+    let mut route_states = Vec::new();
+
+    if let Some(m) = merged {
+        for r in &m.routes {
+            if r.kind == "worker" {
+                continue;
+            }
+            let (cr, rs) =
+                build_caddy_route(r.hostname.as_deref(), r.listen.as_deref(), host_port)?;
+            caddy_routes.push(cr);
+            route_states.push(rs);
+        }
+    } else {
+        for r in effective_config.routing.effective_routes() {
+            let (cr, rs) =
+                build_caddy_route(r.hostname.as_deref(), r.listen.as_deref(), host_port)?;
+            caddy_routes.push(cr);
+            route_states.push(rs);
+        }
+    }
+
+    Ok((caddy_routes, route_states))
+}
+
+/// Resolve the container port for single-container deploys (`merged.routes`,
+/// `[[routing.routes]]`, or flat `[routing] port`).
+fn resolve_container_port(
+    effective_config: &AppConfig,
+    merged: &Option<crate::merge::MergedConfig>,
+    is_worker: bool,
+) -> u16 {
+    if is_worker {
+        return 0;
+    }
+    merged
+        .as_ref()
+        .and_then(|m| {
+            m.routes
+                .iter()
+                .find(|r| r.kind != "worker" && r.port > 0)
+                .map(|r| r.port)
+        })
+        .or_else(|| {
+            effective_config
+                .routing
+                .routes
+                .iter()
+                .find_map(|r| r.port.filter(|&p| p > 0))
+        })
+        .or(effective_config.routing.port)
+        .unwrap_or(0)
 }
 
 /// Runtime state for a single deployed app (current/previous container, port, etc.).
@@ -597,18 +689,32 @@ pub(crate) async fn execute_deploy_inner(
     let is_worker = merged.as_ref().map(|m| m.kind == "worker").unwrap_or(false);
 
     // ── ROUTING GUARD ─────────────────────────────────────────────────────────
-    // HTTP (non-worker) container apps must have a reachable route.
+    // HTTP (non-worker) apps must have a valid, reachable route.
     if !is_worker {
+        if let Err(e) = crate::config::validate_app_routing(&app_name, &effective_config.routing) {
+            ctx.fail(&format!("[routing_invalid] {e}"));
+            record_deploy(&shared, ctx);
+            set_app_failed(shared.app_states, &app_name);
+            return;
+        }
         let has_routes = !effective_config.routing.routes.is_empty();
         let has_domain = effective_config
             .routing
             .domain
             .as_ref()
             .is_some_and(|d| !d.is_empty());
-        let has_port = effective_config.routing.port.is_some_and(|p| p > 0);
-        if !(has_routes || (has_domain && has_port)) {
+        let has_listen = effective_config
+            .routing
+            .listen
+            .as_ref()
+            .is_some_and(|l| !l.is_empty());
+        let has_port = effective_config.routing.port.is_some_and(|p| p > 0)
+            || merged
+                .as_ref()
+                .is_some_and(|m| m.routes.iter().any(|r| r.kind != "worker" && r.port > 0));
+        if !(has_routes || ((has_domain || has_listen) && has_port)) {
             ctx.fail(
-                "[routing_missing] HTTP app requires routing.domain+port or [[routing.routes]]",
+                "[routing_missing] HTTP app requires routing.domain/listen+port or [[routing.routes]]",
             );
             record_deploy(&shared, ctx);
             set_app_failed(shared.app_states, &app_name);
@@ -928,11 +1034,7 @@ async fn execute_blue_green_deploy_container(
             app_name,
             &ctx.image,
             &ctx.tag,
-            if is_worker {
-                0
-            } else {
-                effective_config.routing.port.unwrap_or(0)
-            },
+            resolve_container_port(effective_config, merged, is_worker),
             env_vars.to_vec(),
             &effective_config.network.name,
             &effective_config.resources,
@@ -1037,45 +1139,69 @@ async fn execute_blue_green_deploy_container(
     ctx.status = DeployStatus::Switching;
     record_deploy(shared, ctx);
 
-    let old_container_id = {
+    let (old_container_id, old_route_count) = {
         let states = shared.app_states.read().await;
-        states
-            .get(app_name)
-            .and_then(|s| s.current_container_id.clone())
+        let state = states.get(app_name);
+        (
+            state.and_then(|s| s.current_container_id.clone()),
+            state.map(|s| s.current_routes.len()).unwrap_or(0),
+        )
     };
 
-    if !is_worker
-        && let Err(e) = caddy
-            .set_routes(
-                app_name,
-                &merged
-                    .as_ref()
-                    .map(|m| {
-                        m.routes
-                            .iter()
-                            .map(|r| crate::caddy::Route {
-                                hostname: r.hostname.clone(),
-                                port: new_port,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_else(|| {
-                        vec![crate::caddy::Route {
-                            hostname: effective_config.routing.domain.clone().unwrap_or_default(),
-                            port: new_port,
-                        }]
-                    }),
-            )
-            .await
-    {
-        tracing::error!(app = %app_name, error = %e, "caddy route update failed");
-        if let Some(ref id) = ctx.new_container_id {
-            let _ = runtime.stop_and_remove(id).await;
+    let (caddy_routes, route_states) = if is_worker {
+        (Vec::new(), Vec::new())
+    } else {
+        match build_container_routes(effective_config, merged, new_port) {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Some(ref id) = ctx.new_container_id {
+                    let _ = runtime.stop_and_remove(id).await;
+                }
+                ctx.fail(&format!("[routing_invalid] {e}"));
+                record_deploy(shared, ctx);
+                set_app_failed(shared.app_states, app_name);
+                return;
+            }
         }
-        ctx.fail(&format!("caddy route update failed: {e}"));
-        record_deploy(shared, ctx);
-        set_app_failed(shared.app_states, app_name);
-        return;
+    };
+
+    if is_worker {
+        if old_route_count > 0
+            && let Err(e) = caddy.remove_routes(app_name, old_route_count).await
+        {
+            tracing::warn!(
+                app = %app_name,
+                old_route_count,
+                error = %e,
+                "failed to remove old Caddy routes when deploying worker (non-fatal)"
+            );
+        }
+    } else {
+        if !caddy_routes.is_empty()
+            && let Err(e) = caddy.set_routes(app_name, &caddy_routes).await
+        {
+            tracing::error!(app = %app_name, error = %e, "caddy route update failed");
+            if let Some(ref id) = ctx.new_container_id {
+                let _ = runtime.stop_and_remove(id).await;
+            }
+            ctx.fail(&format!("caddy route update failed: {e}"));
+            record_deploy(shared, ctx);
+            set_app_failed(shared.app_states, app_name);
+            return;
+        }
+        if old_route_count > caddy_routes.len()
+            && let Err(e) = caddy
+                .remove_route_range(app_name, caddy_routes.len(), old_route_count)
+                .await
+        {
+            tracing::warn!(
+                app = %app_name,
+                from = caddy_routes.len(),
+                to = old_route_count,
+                error = %e,
+                "failed to remove orphaned Caddy route slots (non-fatal)"
+            );
+        }
     }
 
     // Update app runtime state
@@ -1087,18 +1213,7 @@ async fn execute_blue_green_deploy_container(
         app_state.current_tag = Some(ctx.tag.clone());
         app_state.current_container_id = ctx.new_container_id.clone();
         app_state.current_port = if is_worker { None } else { ctx.new_port };
-        app_state.current_routes = merged
-            .as_ref()
-            .map(|m| {
-                m.routes
-                    .iter()
-                    .map(|r| RouteState {
-                        hostname: r.hostname.clone(),
-                        port: new_port,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        app_state.current_routes = route_states;
         app_state.deployed_at = Some(Utc::now());
         app_state.deploy_id = Some(ctx.id.clone());
         app_state.status = AppStatus::Running;
@@ -1284,12 +1399,31 @@ async fn execute_blue_green_deploy_pod(
     ctx.status = DeployStatus::HealthChecking;
     record_deploy(shared, ctx);
 
+    let old_route_count = {
+        let states = shared.app_states.read().await;
+        states
+            .get(app_name)
+            .map(|s| s.current_routes.len())
+            .unwrap_or(0)
+    };
+
     if is_worker {
         // App-level worker: skip all health checks, pod was already verified as deployed
         tracing::info!(
             app = app_name,
             "worker pod deployed, skipping HTTP health check"
         );
+
+        if old_route_count > 0
+            && let Err(e) = caddy.remove_routes(app_name, old_route_count).await
+        {
+            tracing::warn!(
+                app = app_name,
+                old_route_count,
+                error = %e,
+                "failed to remove old Caddy routes when deploying worker pod (non-fatal)"
+            );
+        }
 
         // Update app runtime state for worker pod.
         let state_snapshot = {
@@ -1334,11 +1468,12 @@ async fn execute_blue_green_deploy_pod(
         }
     } else {
         // Iterate over routes and check per-container health.
-        let mut http_route_ports: Vec<(String, u16)> = Vec::new();
+        let mut http_routes: Vec<(crate::caddy::Route, RouteState)> = Vec::new();
         let mut any_http_failure = false;
         // Track the last health-check error so the deploy reason can carry the
         // structured `health_unexpected_status` detail when applicable.
         let mut last_http_error: Option<HealthError> = None;
+        let mut last_routing_error: Option<String> = None;
 
         for route in &merged_cfg.routes {
             let container = route.container.as_deref().unwrap_or("web");
@@ -1400,7 +1535,23 @@ async fn execute_blue_green_deploy_pod(
                             last_http_error = Some(e);
                             any_http_failure = true;
                         } else {
-                            http_route_ports.push((route.hostname.clone(), host_port));
+                            match build_caddy_route(
+                                route.hostname.as_deref(),
+                                route.listen.as_deref(),
+                                host_port,
+                            ) {
+                                Ok(pair) => http_routes.push(pair),
+                                Err(e) => {
+                                    tracing::error!(
+                                        app = app_name,
+                                        container = %container,
+                                        error = %e,
+                                        "invalid pod route configuration"
+                                    );
+                                    last_routing_error = Some(e);
+                                    any_http_failure = true;
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -1421,10 +1572,13 @@ async fn execute_blue_green_deploy_pod(
             if let Err(te) = runtime.teardown_pod(&manifest_path).await {
                 tracing::warn!(app = app_name, error = %te, "failed to teardown pod after health check failure (non-fatal)");
             }
-            let reason = match &last_http_error {
-                Some(e) => format_health_reason(e),
-                None => "[health_check_failed] health check failed for one or more HTTP containers"
-                    .to_string(),
+            let reason = match (&last_routing_error, &last_http_error) {
+                (Some(e), _) => format!("[routing_invalid] {e}"),
+                (None, Some(e)) => format_health_reason(e),
+                (None, None) => {
+                    "[health_check_failed] health check failed for one or more HTTP containers"
+                        .to_string()
+                }
             };
             ctx.fail(&reason);
             record_deploy(shared, ctx);
@@ -1433,7 +1587,7 @@ async fn execute_blue_green_deploy_pod(
         }
 
         // Record the first HTTP route port for backward compat.
-        ctx.new_port = http_route_ports.first().map(|(_, p)| *p);
+        ctx.new_port = http_routes.first().map(|(r, _)| r.port);
 
         // ── SWITCH (pod) ──────────────────────────────────────────────
         ctx.status = DeployStatus::Switching;
@@ -1447,19 +1601,10 @@ async fn execute_blue_green_deploy_pod(
         };
 
         // Set Caddy routes only for HTTP routes.
-        if !http_route_ports.is_empty()
-            && let Err(e) = caddy
-                .set_routes(
-                    app_name,
-                    &http_route_ports
-                        .iter()
-                        .map(|(hostname, port)| crate::caddy::Route {
-                            hostname: hostname.clone(),
-                            port: *port,
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .await
+        let caddy_routes: Vec<crate::caddy::Route> =
+            http_routes.iter().map(|(r, _)| r.clone()).collect();
+        if !caddy_routes.is_empty()
+            && let Err(e) = caddy.set_routes(app_name, &caddy_routes).await
         {
             tracing::error!(app = app_name, error = %e, "caddy route update failed");
             if let Err(te) = runtime.teardown_pod(&manifest_path).await {
@@ -1472,6 +1617,19 @@ async fn execute_blue_green_deploy_pod(
             set_app_failed(shared.app_states, app_name);
             return;
         }
+        if old_route_count > caddy_routes.len()
+            && let Err(e) = caddy
+                .remove_route_range(app_name, caddy_routes.len(), old_route_count)
+                .await
+        {
+            tracing::warn!(
+                app = app_name,
+                from = caddy_routes.len(),
+                to = old_route_count,
+                error = %e,
+                "failed to remove orphaned Caddy route slots (non-fatal)"
+            );
+        }
 
         // Update app runtime state for pod with per-route ports.
         let state_snapshot = {
@@ -1481,14 +1639,8 @@ async fn execute_blue_green_deploy_pod(
             app_state.current_tag = Some(ctx.tag.clone());
             app_state.current_pod_name = Some(pod_name.clone());
             app_state.current_manifest_path = Some(manifest_path.clone());
-            app_state.current_port = http_route_ports.first().map(|(_, p)| *p);
-            app_state.current_routes = http_route_ports
-                .iter()
-                .map(|(hostname, port)| RouteState {
-                    hostname: hostname.clone(),
-                    port: *port,
-                })
-                .collect();
+            app_state.current_port = http_routes.first().map(|(r, _)| r.port);
+            app_state.current_routes = http_routes.into_iter().map(|(_, rs)| rs).collect();
             app_state.deployed_at = Some(Utc::now());
             app_state.deploy_id = Some(ctx.id.clone());
             app_state.status = AppStatus::Running;
@@ -1556,16 +1708,15 @@ async fn execute_recreate_deploy_container(
         .map(|m| m.volumes.clone())
         .unwrap_or_default();
 
-    // Read old container id from app state (if any).
-    let old_container_id = {
+    // Read old container id, tag, and route count from app state (if any).
+    let (old_container_id, old_tag, old_route_count) = {
         let states = shared.app_states.read().await;
-        states
-            .get(app_name)
-            .and_then(|s| s.current_container_id.clone())
-    };
-    let old_tag = {
-        let states = shared.app_states.read().await;
-        states.get(app_name).and_then(|s| s.current_tag.clone())
+        let state = states.get(app_name);
+        (
+            state.and_then(|s| s.current_container_id.clone()),
+            state.and_then(|s| s.current_tag.clone()),
+            state.map(|s| s.current_routes.len()).unwrap_or(0),
+        )
     };
 
     // ── STEP 1: STOP OLD CONTAINER ──────────────────────────────────────────
@@ -1590,12 +1741,12 @@ async fn execute_recreate_deploy_container(
     // ── STEP 2: REMOVE CADDY ROUTE ─────────────────────────────────────────
     ctx.status = DeployStatus::RemovingRoute;
     record_deploy(shared, ctx);
-    if let Err(e) = caddy.remove_route(app_name).await {
+    if let Err(e) = caddy.remove_routes(app_name, old_route_count.max(1)).await {
         // Non-fatal: route might not exist (first deploy) or already gone.
         tracing::warn!(
             app = app_name,
             error = %e,
-            "failed to remove caddy route (non-fatal, continuing)"
+            "failed to remove caddy routes (non-fatal, continuing)"
         );
     }
 
@@ -1608,11 +1759,7 @@ async fn execute_recreate_deploy_container(
             app_name,
             &ctx.image,
             &ctx.tag,
-            if is_worker {
-                0
-            } else {
-                effective_config.routing.port.unwrap_or(0)
-            },
+            resolve_container_port(effective_config, merged, is_worker),
             env_vars.to_vec(),
             &effective_config.network.name,
             &effective_config.resources,
@@ -1717,29 +1864,37 @@ async fn execute_recreate_deploy_container(
     ctx.status = DeployStatus::Switching;
     record_deploy(shared, ctx);
 
+    let (caddy_routes, route_states) = if is_worker {
+        (Vec::new(), Vec::new())
+    } else {
+        match build_container_routes(effective_config, merged, new_port) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = runtime.stop_and_remove(&new_container_id).await;
+                tracing::error!(app = app_name, error = %e, "invalid routing config (recreate)");
+                rollback_recreate_container(
+                    shared,
+                    runtime,
+                    caddy,
+                    health,
+                    ctx,
+                    app_name,
+                    &old_container_id,
+                    &old_tag,
+                    effective_config,
+                    &container_volumes,
+                    env_vars,
+                    None,
+                )
+                .await;
+                return;
+            }
+        }
+    };
+
     if !is_worker
-        && let Err(e) = caddy
-            .set_routes(
-                app_name,
-                &merged
-                    .as_ref()
-                    .map(|m| {
-                        m.routes
-                            .iter()
-                            .map(|r| crate::caddy::Route {
-                                hostname: r.hostname.clone(),
-                                port: new_port,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_else(|| {
-                        vec![crate::caddy::Route {
-                            hostname: effective_config.routing.domain.clone().unwrap_or_default(),
-                            port: new_port,
-                        }]
-                    }),
-            )
-            .await
+        && !caddy_routes.is_empty()
+        && let Err(e) = caddy.set_routes(app_name, &caddy_routes).await
     {
         tracing::error!(app = app_name, error = %e, "caddy route update failed (recreate)");
         let _ = runtime.stop_and_remove(&new_container_id).await;
@@ -1770,18 +1925,7 @@ async fn execute_recreate_deploy_container(
         app_state.current_tag = Some(ctx.tag.clone());
         app_state.current_container_id = ctx.new_container_id.clone();
         app_state.current_port = if is_worker { None } else { ctx.new_port };
-        app_state.current_routes = merged
-            .as_ref()
-            .map(|m| {
-                m.routes
-                    .iter()
-                    .map(|r| RouteState {
-                        hostname: r.hostname.clone(),
-                        port: new_port,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        app_state.current_routes = route_states;
         app_state.deployed_at = Some(Utc::now());
         app_state.deploy_id = Some(ctx.id.clone());
         app_state.status = AppStatus::Running;
@@ -1866,31 +2010,17 @@ async fn rollback_recreate_container(
 
         if runtime.start_container(old_id).await.is_ok() {
             // Re-discover port (may have changed after restart)
-            let container_port = effective_config.routing.port.unwrap_or(0);
+            let container_port = resolve_container_port(effective_config, &None, false);
             let discovered_port = runtime
                 .inspect_container_port(old_id, container_port)
                 .await
                 .unwrap_or(old_port.unwrap_or(0));
 
             // Restore Caddy route
-            if effective_config.routing.domain.is_none()
-                && effective_config.routing.routes.is_empty()
-            {
-                // Worker — no route to restore
-            } else if let Err(e) = caddy
-                .set_routes(
-                    app_name,
-                    &effective_config
-                        .routing
-                        .effective_routes()
-                        .iter()
-                        .map(|r| crate::caddy::Route {
-                            hostname: r.hostname.clone(),
-                            port: discovered_port,
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .await
+            if let Ok((routes, _)) =
+                build_container_routes(effective_config, &None, discovered_port)
+                && !routes.is_empty()
+                && let Err(e) = caddy.set_routes(app_name, &routes).await
             {
                 tracing::warn!(
                     app = app_name,
@@ -1926,7 +2056,7 @@ async fn rollback_recreate_container(
                 app_name,
                 &ctx.image,
                 prev_tag,
-                effective_config.routing.port.unwrap_or(0),
+                resolve_container_port(effective_config, &None, false),
                 env_vars.to_vec(),
                 &effective_config.network.name,
                 &effective_config.resources,
@@ -1947,24 +2077,10 @@ async fn rollback_recreate_container(
 
                 if fallback_healthy {
                     // Set route
-                    if effective_config.routing.domain.is_none()
-                        && effective_config.routing.routes.is_empty()
-                    {
-                        // Worker — no route
-                    } else if let Err(e) = caddy
-                        .set_routes(
-                            app_name,
-                            &effective_config
-                                .routing
-                                .effective_routes()
-                                .iter()
-                                .map(|r| crate::caddy::Route {
-                                    hostname: r.hostname.clone(),
-                                    port: fallback_port,
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .await
+                    if let Ok((routes, _)) =
+                        build_container_routes(effective_config, &None, fallback_port)
+                        && !routes.is_empty()
+                        && let Err(e) = caddy.set_routes(app_name, &routes).await
                     {
                         tracing::warn!(
                             app = app_name,
@@ -2698,17 +2814,38 @@ mod tests {
 
     // ── Mock: ReverseProxy ────────────────────────────────────────────────────
 
+    type RecordedRoutes = Arc<std::sync::Mutex<Vec<(String, Vec<Route>)>>>;
+    type RecordedRemovals = Arc<std::sync::Mutex<Vec<(String, usize, usize)>>>;
+
     struct MockCaddy {
         ok: bool,
+        recorded_routes: RecordedRoutes,
+        removed_ranges: RecordedRemovals,
     }
 
     impl MockCaddy {
         fn success() -> Self {
-            Self { ok: true }
+            Self {
+                ok: true,
+                recorded_routes: Arc::new(std::sync::Mutex::new(Vec::new())),
+                removed_ranges: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
         }
 
         fn failing() -> Self {
-            Self { ok: false }
+            Self {
+                ok: false,
+                recorded_routes: Arc::new(std::sync::Mutex::new(Vec::new())),
+                removed_ranges: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn recorded_routes(&self) -> Vec<(String, Vec<Route>)> {
+            self.recorded_routes.lock().unwrap().clone()
+        }
+
+        fn removed_ranges(&self) -> Vec<(String, usize, usize)> {
+            self.removed_ranges.lock().unwrap().clone()
         }
     }
 
@@ -2740,10 +2877,14 @@ mod tests {
 
         fn set_routes<'a>(
             &'a self,
-            _app_name: &'a str,
-            _routes: &'a [Route],
+            app_name: &'a str,
+            routes: &'a [Route],
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CaddyError>> + Send + 'a>>
         {
+            self.recorded_routes
+                .lock()
+                .unwrap()
+                .push((app_name.to_string(), routes.to_vec()));
             let result = if self.ok {
                 Ok(())
             } else {
@@ -2756,10 +2897,28 @@ mod tests {
 
         fn remove_routes<'a>(
             &'a self,
-            _app_name: &'a str,
-            _route_count: usize,
+            app_name: &'a str,
+            route_count: usize,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CaddyError>> + Send + 'a>>
         {
+            self.removed_ranges
+                .lock()
+                .unwrap()
+                .push((app_name.to_string(), 0, route_count));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn remove_route_range<'a>(
+            &'a self,
+            app_name: &'a str,
+            start: usize,
+            end: usize,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CaddyError>> + Send + 'a>>
+        {
+            self.removed_ranges
+                .lock()
+                .unwrap()
+                .push((app_name.to_string(), start, end));
             Box::pin(async { Ok(()) })
         }
     }
@@ -2863,6 +3022,7 @@ mod tests {
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
+                listen: None,
                 port: Some(3000),
                 routes: vec![],
                 tls: None,
@@ -4078,6 +4238,7 @@ container = "web"
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
+                listen: None,
                 port: Some(3000),
                 routes: vec![],
                 tls: None,
@@ -4119,6 +4280,7 @@ container = "web"
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
+                listen: None,
                 port: Some(3000),
                 routes: vec![],
                 tls: None,
@@ -4156,6 +4318,7 @@ container = "web"
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
+                listen: None,
                 port: Some(3000),
                 routes: vec![],
                 tls: None,
@@ -4188,6 +4351,7 @@ container = "web"
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
+                listen: None,
                 port: Some(3000),
                 routes: vec![],
                 tls: None,
@@ -4812,6 +4976,7 @@ container = "web"
         // Remove routing: no domain, no port, no routes.
         app_config.routing = RoutingConfig {
             domain: None,
+            listen: None,
             port: None,
             routes: vec![],
             tls: None,
@@ -5769,5 +5934,316 @@ spec:
             !logs.contains(SENTINEL),
             "sentinel leaked into logs: {logs}"
         );
+    }
+
+    // ── Loopback listen deploy tests (blue-green, recreate, Podman pod) ───────
+
+    #[tokio::test]
+    async fn test_blue_green_deploy_loopback_listen_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = test_slip_config(tmp.path().to_path_buf());
+        let mut app_config = test_app_config();
+        app_config.routing = RoutingConfig {
+            domain: None,
+            listen: Some("127.0.0.1:14889".to_string()),
+            port: Some(3000),
+            routes: vec![],
+            tls: None,
+        };
+        let mut apps = HashMap::new();
+        apps.insert("testapp".to_string(), app_config);
+        let apps: RwLock<HashMap<String, AppConfig>> = RwLock::new(apps);
+        let app_states: RwLock<HashMap<String, AppRuntimeState>> = RwLock::new(HashMap::new());
+        let deploys: DashMap<String, DeployContext> = DashMap::new();
+
+        let docker = MockDocker::new();
+        let caddy = MockCaddy::success();
+        let health = MockHealth::passing();
+        let mut ctx = DeployContext::new(
+            "dep_loop_bg01".to_string(),
+            "testapp".to_string(),
+            "ghcr.io/org/testapp".to_string(),
+            "v1.0.0".to_string(),
+            TriggerSource::Webhook,
+        );
+
+        execute_deploy_inner(
+            make_shared(&config, &apps, &app_states, &deploys),
+            &docker,
+            &caddy,
+            &health,
+            &mut ctx,
+        )
+        .await;
+
+        assert_eq!(
+            ctx.status,
+            DeployStatus::Completed,
+            "error: {:?}",
+            ctx.error
+        );
+
+        let recorded = caddy.recorded_routes();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "testapp");
+        assert_eq!(recorded[0].1.len(), 1);
+        assert_eq!(
+            recorded[0].1[0].listen,
+            Some("127.0.0.1:14889".parse().unwrap())
+        );
+
+        let states = app_states.read().await;
+        let state = states.get("testapp").unwrap();
+        assert_eq!(state.status, AppStatus::Running);
+        assert_eq!(state.current_routes.len(), 1);
+        assert_eq!(
+            state.current_routes[0].listen.as_deref(),
+            Some("127.0.0.1:14889")
+        );
+
+        // Verify persisted JSON on disk contains the loopback listen route.
+        let loaded = state::load_app_states(&tmp.path().join("state")).unwrap();
+        assert_eq!(
+            loaded["testapp"].current_routes[0].listen.as_deref(),
+            Some("127.0.0.1:14889")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recreate_deploy_loopback_listen_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = test_slip_config(tmp.path().to_path_buf());
+        let mut app_config = test_app_config();
+        app_config.deploy.strategy = "recreate".to_string();
+        app_config.routing = RoutingConfig {
+            domain: None,
+            listen: Some("127.0.0.1:14891".to_string()),
+            port: Some(3000),
+            routes: vec![],
+            tls: None,
+        };
+        let mut apps = HashMap::new();
+        apps.insert("testapp".to_string(), app_config);
+        let apps: RwLock<HashMap<String, AppConfig>> = RwLock::new(apps);
+        let app_states: RwLock<HashMap<String, AppRuntimeState>> = RwLock::new(HashMap::new());
+        let deploys: DashMap<String, DeployContext> = DashMap::new();
+
+        let docker = MockDocker::new();
+        let caddy = MockCaddy::success();
+        let health = MockHealth::passing();
+        let mut ctx = DeployContext::new(
+            "dep_loop_rec01".to_string(),
+            "testapp".to_string(),
+            "ghcr.io/org/testapp".to_string(),
+            "v1.0.0".to_string(),
+            TriggerSource::Webhook,
+        );
+
+        execute_deploy_inner(
+            make_shared(&config, &apps, &app_states, &deploys),
+            &docker,
+            &caddy,
+            &health,
+            &mut ctx,
+        )
+        .await;
+
+        assert_eq!(
+            ctx.status,
+            DeployStatus::Completed,
+            "error: {:?}",
+            ctx.error
+        );
+        let recorded = caddy.recorded_routes();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].1[0].listen,
+            Some("127.0.0.1:14891".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pod_deploy_loopback_listen_multi_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = test_slip_config(tmp.path().to_path_buf());
+        let mut app_config = test_app_config();
+        app_config.routing = RoutingConfig {
+            domain: None,
+            listen: None,
+            port: None,
+            routes: vec![
+                crate::config::RouteEntry {
+                    hostname: None,
+                    listen: Some("127.0.0.1:14889".to_string()),
+                    port: None,
+                    tls: None,
+                },
+                crate::config::RouteEntry {
+                    hostname: None,
+                    listen: Some("[::1]:14890".to_string()),
+                    port: None,
+                    tls: None,
+                },
+            ],
+            tls: None,
+        };
+        let mut apps = HashMap::new();
+        apps.insert("testapp".to_string(), app_config);
+        let apps: RwLock<HashMap<String, AppConfig>> = RwLock::new(apps);
+        let app_states: RwLock<HashMap<String, AppRuntimeState>> = RwLock::new(HashMap::new());
+        let deploys: DashMap<String, DeployContext> = DashMap::new();
+
+        let repo_toml = r#"
+[app]
+name = "testapp"
+kind = "pod"
+manifest = "pod.yaml"
+
+[[routing.routes]]
+port = 3000
+container = "web"
+
+[[routing.routes]]
+port = 3001
+container = "admin"
+"#;
+        let docker = MockDocker::with_pod_support(
+            repo_toml.as_bytes().to_vec(),
+            POD_YAML_FIXTURE.as_bytes().to_vec(),
+            44444,
+        );
+        let caddy = MockCaddy::success();
+        let health = MockHealth::passing();
+        let mut ctx = pod_deploy_ctx();
+
+        execute_deploy_inner(
+            make_shared(&config, &apps, &app_states, &deploys),
+            &docker,
+            &caddy,
+            &health,
+            &mut ctx,
+        )
+        .await;
+
+        assert_eq!(
+            ctx.status,
+            DeployStatus::Completed,
+            "error: {:?}",
+            ctx.error
+        );
+
+        let recorded = caddy.recorded_routes();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "testapp");
+        assert_eq!(recorded[0].1.len(), 2);
+        assert_eq!(
+            recorded[0].1[0].listen,
+            Some("127.0.0.1:14889".parse().unwrap())
+        );
+        assert_eq!(recorded[0].1[0].port, 44444);
+        assert_eq!(
+            recorded[0].1[1].listen,
+            Some("[::1]:14890".parse().unwrap())
+        );
+        assert_eq!(recorded[0].1[1].port, 44444);
+
+        let states = app_states.read().await;
+        let state = states.get("testapp").unwrap();
+        assert_eq!(state.current_routes.len(), 2);
+        assert_eq!(
+            state.current_routes[0].listen.as_deref(),
+            Some("127.0.0.1:14889")
+        );
+        assert_eq!(
+            state.current_routes[1].listen.as_deref(),
+            Some("[::1]:14890")
+        );
+    }
+
+    #[test]
+    fn resolve_container_port_prefers_routes_over_flat_port() {
+        let mut app_config = test_app_config();
+        app_config.routing = RoutingConfig {
+            domain: None,
+            listen: None,
+            port: Some(8080),
+            routes: vec![crate::config::RouteEntry {
+                hostname: None,
+                listen: Some("127.0.0.1:14889".to_string()),
+                port: Some(3000),
+                tls: None,
+            }],
+            tls: None,
+        };
+        assert_eq!(resolve_container_port(&app_config, &None, false), 3000);
+        assert_eq!(resolve_container_port(&app_config, &None, true), 0);
+    }
+
+    #[tokio::test]
+    async fn test_deploy_cleans_up_shrunk_route_slots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = test_slip_config(tmp.path().to_path_buf());
+        let mut app_config = test_app_config();
+        app_config.routing = RoutingConfig {
+            domain: None,
+            listen: Some("127.0.0.1:14889".to_string()),
+            port: Some(3000),
+            routes: vec![],
+            tls: None,
+        };
+        let mut apps = HashMap::new();
+        apps.insert("testapp".to_string(), app_config);
+        let apps = RwLock::new(apps);
+
+        let mut initial_states = HashMap::new();
+        initial_states.insert(
+            "testapp".to_string(),
+            AppRuntimeState {
+                status: AppStatus::Running,
+                current_routes: vec![
+                    RouteState {
+                        hostname: String::new(),
+                        listen: Some("127.0.0.1:14889".to_string()),
+                        port: 41000,
+                    },
+                    RouteState {
+                        hostname: String::new(),
+                        listen: Some("127.0.0.1:14890".to_string()),
+                        port: 41001,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let app_states = RwLock::new(initial_states);
+        let deploys: DashMap<String, DeployContext> = DashMap::new();
+
+        let docker = MockDocker::new();
+        let caddy = MockCaddy::success();
+        let health = MockHealth::passing();
+        let mut ctx = DeployContext::new(
+            "dep_shrink01".to_string(),
+            "testapp".to_string(),
+            "ghcr.io/org/testapp".to_string(),
+            "v2.0.0".to_string(),
+            TriggerSource::Webhook,
+        );
+
+        execute_deploy_inner(
+            make_shared(&config, &apps, &app_states, &deploys),
+            &docker,
+            &caddy,
+            &health,
+            &mut ctx,
+        )
+        .await;
+
+        assert_eq!(
+            ctx.status,
+            DeployStatus::Completed,
+            "error: {:?}",
+            ctx.error
+        );
+        assert_eq!(caddy.removed_ranges(), vec![("testapp".to_string(), 1, 2)]);
     }
 }
