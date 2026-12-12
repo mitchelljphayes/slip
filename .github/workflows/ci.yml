@@ -427,8 +427,57 @@ jobs:
           fi
           echo "Contract tests passed: $PASSED"
           exit "$EXIT_CODE"
+      - name: Run Podman app container hardening test
+        run: |
+          set -o pipefail
+          EXIT_CODE=0
+          sudo -E env -i \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            RUST_BACKTRACE=1 \
+            cargo test -p slip-core --test container_hardening podman_ -- --ignored --test-threads=1 \
+            2>&1 | tee /tmp/podman-hardening.log || EXIT_CODE=$?
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "ERROR: Podman hardening tests exited $EXIT_CODE - see output above"
+            exit "$EXIT_CODE"
+          fi
+          PASSED=$(grep -oP 'test result: ok\. \K\d+' /tmp/podman-hardening.log | tail -1 || true)
+          if [ -z "$PASSED" ] || [ "$PASSED" -eq 0 ]; then
+            echo "ERROR: 0 Podman hardening tests passed"
+            exit 1
+          fi
+          echo "Podman hardening tests passed: $PASSED"
       - name: Cleanup
         if: always()
         run: |
           sudo podman rm -f $(sudo podman ps -a --filter "label=slip.managed=true" -q) 2>/dev/null || true
           sudo rm -rf /tmp/slip-services-test-*
+
+  container-hardening:
+    name: Container Hardening Tests (Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: cargo --version && rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Docker app container hardening test
+        run: |
+          set -o pipefail
+          EXIT_CODE=0
+          cargo test -p slip-core --test container_hardening docker_ -- --ignored --test-threads=1 \
+            2>&1 | tee /tmp/docker-hardening.log || EXIT_CODE=$?
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "ERROR: Docker hardening tests exited $EXIT_CODE - see output above"
+            exit "$EXIT_CODE"
+          fi
+          PASSED=$(grep -oP 'test result: ok\. \K\d+' /tmp/docker-hardening.log | tail -1 || true)
+          if [ -z "$PASSED" ] || [ "$PASSED" -eq 0 ]; then
+            echo "ERROR: 0 Docker hardening tests passed"
+            exit 1
+          fi
+          echo "Docker hardening tests passed: $PASSED"
+      - name: Cleanup
+        if: always()
+        run: docker rm -f $(docker ps -a --filter "label=slip.managed=true" -q) 2>/dev/null || true

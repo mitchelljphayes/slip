@@ -18,8 +18,7 @@ use crate::deploy::{AppStatus, DeployStatus};
 use crate::docker::parse_memory_limit;
 use crate::error::RuntimeError;
 use crate::health::HealthCheck;
-use crate::repo_config::RepoResourceConfig;
-use crate::runtime::RuntimeBackend;
+use crate::runtime::{ContainerStartOptions, RuntimeBackend};
 use crate::state;
 
 // ─── Core state types ─────────────────────────────────────────────────────────
@@ -322,7 +321,7 @@ pub(crate) fn resolve_max_limit(
 ///
 /// The function **never** returns limits higher than `server_config` allows.
 pub(crate) fn effective_preview_resources(
-    repo_resources: &Option<RepoResourceConfig>,
+    repo_resources: &Option<ResourceConfig>,
     server_config: &Option<ServerPreviewConfig>,
     app_default_resources: &ResourceConfig,
 ) -> ResourceConfig {
@@ -336,6 +335,12 @@ pub(crate) fn effective_preview_resources(
         }
         if let Some(ref cpus) = repo.cpus {
             result.cpus = Some(cpus.clone());
+        }
+        if let Some(pids) = repo.pids_limit {
+            result.pids_limit = Some(match result.pids_limit {
+                Some(cap) => cap.min(pids),
+                None => pids,
+            });
         }
     }
 
@@ -986,21 +991,27 @@ pub(crate) async fn execute_preview_deploy_inner(
         (None, host_port, Some(pod_name), Some(manifest_path))
     } else {
         // ── CONTAINER DEPLOY ─────────────────────────────────────────────────
+        // Preview containers are ephemeral (TTL-managed), so they stay on `no`
+        // restart policy rather than `unless-stopped` while still inheriting
+        // `[security]`, `[resources].pids_limit`, and `[app].command`.
         let (container_id, host_port) = match runtime
-            .create_and_start(
-                &preview_app_name,
-                &ctx.image,
-                &ctx.tag,
-                if is_worker {
+            .create_and_start(ContainerStartOptions {
+                app_name: &preview_app_name,
+                image: &ctx.image,
+                tag: &ctx.tag,
+                container_port: if is_worker {
                     0
                 } else {
                     effective_config.routing.port.unwrap_or(0)
                 },
-                env_vars,
-                &effective_config.network.name,
-                &effective_config.resources,
-                &preview_volumes,
-            )
+                env_vars: &env_vars,
+                network: &effective_config.network.name,
+                resources: &effective_config.resources,
+                volumes: &preview_volumes,
+                security: &effective_config.security,
+                command: effective_config.app.command.as_deref(),
+                restart_unless_stopped: false,
+            })
             .await
         {
             Ok(result) => result,
@@ -1410,7 +1421,6 @@ mod tests {
     };
     use crate::error::{CaddyError, HealthError, RuntimeError};
     use crate::health::HealthCheck;
-    use crate::repo_config::RepoResourceConfig;
     use crate::runtime::{PodInfo, RegistryCredentials, RuntimeBackend};
 
     // ── Mock: RuntimeBackend ──────────────────────────────────────────────────
@@ -1570,14 +1580,7 @@ mod tests {
 
         fn create_and_start<'a>(
             &'a self,
-            _app_name: &'a str,
-            _image: &'a str,
-            _tag: &'a str,
-            _container_port: u16,
-            _env_vars: Vec<String>,
-            _network: &'a str,
-            _resources: &'a crate::config::ResourceConfig,
-            _volumes: &'a [crate::merge::MergedVolume],
+            _opts: ContainerStartOptions<'a>,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(String, u16), RuntimeError>> + Send + 'a>,
         > {
@@ -1951,6 +1954,7 @@ mod tests {
                 name: "testapp".to_string(),
                 image: "ghcr.io/org/testapp".to_string(),
                 secret: None,
+                command: None,
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
@@ -1975,6 +1979,7 @@ mod tests {
             env: HashMap::new(),
             env_file: None,
             resources: ResourceConfig::default(),
+            security: crate::config::AppSecurityConfig::default(),
             network: crate::config::NetworkConfig::default(),
             preview: None,
             volumes: Vec::new(),
@@ -3159,14 +3164,46 @@ max = {max}
         ResourceConfig {
             memory: memory.map(|s| s.to_string()),
             cpus: cpus.map(|s| s.to_string()),
+            pids_limit: None,
         }
     }
 
-    fn make_repo_resource(memory: Option<&str>, cpus: Option<&str>) -> Option<RepoResourceConfig> {
-        Some(RepoResourceConfig {
-            memory: memory.map(|s| s.to_string()),
-            cpus: cpus.map(|s| s.to_string()),
-        })
+    fn make_repo_resource(memory: Option<&str>, cpus: Option<&str>) -> Option<ResourceConfig> {
+        Some(make_resource_config(memory, cpus))
+    }
+
+    #[test]
+    fn effective_preview_resources_caps_pids_limit_at_app_default() {
+        let app_defaults = ResourceConfig {
+            memory: Some("512m".into()),
+            cpus: Some("1.0".into()),
+            pids_limit: Some(64),
+        };
+        let raise = Some(ResourceConfig {
+            pids_limit: Some(256),
+            ..Default::default()
+        });
+        assert_eq!(
+            effective_preview_resources(&raise, &None, &app_defaults).pids_limit,
+            Some(64),
+            "preview must not raise app-level pids_limit"
+        );
+
+        let tighten = Some(ResourceConfig {
+            pids_limit: Some(32),
+            ..Default::default()
+        });
+        assert_eq!(
+            effective_preview_resources(&tighten, &None, &app_defaults).pids_limit,
+            Some(32),
+            "preview may tighten app-level pids_limit"
+        );
+
+        let uncapped = ResourceConfig::default();
+        assert_eq!(
+            effective_preview_resources(&raise, &None, &uncapped).pids_limit,
+            Some(256)
+        );
     }
 
     fn make_server_preview_config_with_limits(

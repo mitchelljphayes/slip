@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::api::AppResponse;
-use crate::config::format_duration;
+use crate::config::{AppSecurityConfig, ResourceConfig, format_duration};
 use crate::repo_config::RepoConfig;
 
 // ─── Pushable subset ──────────────────────────────────────────────────────────
@@ -23,10 +23,13 @@ use crate::repo_config::RepoConfig;
 #[derive(Debug, Serialize)]
 struct Pushable {
     image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<Vec<String>>,
     domain: Option<String>,
     port: Option<u16>,
     health: PushableHealth,
-    resources: PushableResources,
+    resources: ResourceConfig,
+    security: AppSecurityConfig,
     deploy: PushableDeploy,
     env: BTreeMap<String, String>,
     volumes: Vec<PushableVolume>,
@@ -43,12 +46,6 @@ struct PushableHealth {
     start_period_secs: Option<f64>,
     /// Canonical string form (e.g. `"200-399"`), or `None` when unset.
     expect_status: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct PushableResources {
-    memory: Option<String>,
-    cpus: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -82,6 +79,7 @@ struct PushableNeed {
 fn repo_pushable(cfg: &RepoConfig) -> Pushable {
     Pushable {
         image: cfg.app.image.clone(),
+        command: cfg.app.command.clone(),
         domain: cfg.routing.domain.clone(),
         port: cfg.routing.port,
         health: PushableHealth {
@@ -96,14 +94,8 @@ fn repo_pushable(cfg: &RepoConfig) -> Pushable {
                 .as_ref()
                 .map(crate::status_expectation::StatusExpectation::canonical),
         },
-        resources: PushableResources {
-            memory: cfg
-                .defaults
-                .resources
-                .as_ref()
-                .and_then(|r| r.memory.clone()),
-            cpus: cfg.defaults.resources.as_ref().and_then(|r| r.cpus.clone()),
-        },
+        resources: cfg.defaults.resources.clone().unwrap_or_default(),
+        security: cfg.security.clone(),
         deploy: PushableDeploy {
             strategy: cfg.deploy.as_ref().and_then(|d| d.strategy.clone()),
             drain_timeout_secs: cfg
@@ -165,6 +157,7 @@ fn server_pushable(resp: &AppResponse) -> Pushable {
 
     Pushable {
         image: Some(resp.image.clone()),
+        command: resp.command.clone(),
         domain,
         port,
         health: PushableHealth {
@@ -179,10 +172,8 @@ fn server_pushable(resp: &AppResponse) -> Pushable {
                 .as_ref()
                 .map(crate::status_expectation::StatusExpectation::canonical),
         },
-        resources: PushableResources {
-            memory: resp.resources.memory.clone(),
-            cpus: resp.resources.cpus.clone(),
-        },
+        resources: resp.resources.clone(),
+        security: resp.security.clone(),
         deploy: PushableDeploy {
             strategy: Some(resp.deploy.strategy.clone()),
             drain_timeout_secs: Some(resp.deploy.drain_timeout.as_secs_f64()),
@@ -267,13 +258,18 @@ fn normalize_server_to_repo(repo: &Pushable, server: &mut Pushable) {
     if repo.health.expect_status.is_none() {
         server.health.expect_status = None;
     }
-    // Resources: if repo has None, server should also be None
+    // Resources: memory and cpus are unmanaged when repo leaves them None.
+    // `pids_limit` uses full-replace/explicit-clear semantics (like env/needs)
+    // so removals appear in the diff and are never silently wiped.
     if repo.resources.memory.is_none() {
         server.resources.memory = None;
     }
     if repo.resources.cpus.is_none() {
         server.resources.cpus = None;
     }
+    // Security and command use full-replace/explicit-clear semantics (like env
+    // and needs): the repo is authoritative so removals appear in the diff and
+    // an unrelated apply never silently resets them without showing up in the diff.
     // Deploy: if repo has None, server should also be None
     if repo.deploy.strategy.is_none() {
         server.deploy.strategy = None;
@@ -489,6 +485,10 @@ pub fn build_update_payload(repo: &RepoConfig) -> Value {
         payload["image"] = Value::String(image.clone());
     }
 
+    // Command (explicit-clear: null clears server command, array sets it)
+    payload["command"] =
+        serde_json::to_value(&repo.app.command).expect("Option<Vec<String>> is serializable");
+
     // Domain
     if let Some(ref domain) = repo.routing.domain {
         payload["domain"] = Value::String(domain.clone());
@@ -533,17 +533,29 @@ pub fn build_update_payload(repo: &RepoConfig) -> Value {
         payload["health"] = h;
     }
 
-    // Resources
+    // Resources: omit unmanaged memory/cpus when None so PATCH preserves
+    // server-side values, while always emitting pids_limit (number or null)
+    // to match compute_diff's explicit-clear semantics.
+    let mut r = serde_json::Map::new();
     if let Some(ref res) = repo.defaults.resources {
-        let mut r = serde_json::json!({});
         if let Some(ref mem) = res.memory {
-            r["memory"] = Value::String(mem.clone());
+            r.insert("memory".to_string(), Value::String(mem.clone()));
         }
         if let Some(ref cpus) = res.cpus {
-            r["cpus"] = Value::String(cpus.clone());
+            r.insert("cpus".to_string(), Value::String(cpus.clone()));
         }
-        payload["resources"] = r;
+        r.insert(
+            "pids_limit".to_string(),
+            res.pids_limit.map(Value::from).unwrap_or(Value::Null),
+        );
+    } else {
+        r.insert("pids_limit".to_string(), Value::Null);
     }
+    payload["resources"] = Value::Object(r);
+
+    // Security (full replace: default empty config clears server hardening)
+    payload["security"] =
+        serde_json::to_value(&repo.security).expect("AppSecurityConfig is serializable");
 
     // Deploy: always send explicit hooks (full-replace semantics) so removing
     // [deploy.hooks.pre_swap] clears it on the server even when no other
@@ -657,6 +669,10 @@ pub fn build_create_payload(repo: &RepoConfig) -> Result<Value, String> {
         payload["port"] = Value::Number(port.into());
     }
 
+    if let Some(ref command) = repo.app.command {
+        payload["command"] = serde_json::to_value(command).expect("Vec<String> is serializable");
+    }
+
     // Health
     let mut health: Option<Value> = None;
     if repo.health.path.is_some()
@@ -693,14 +709,13 @@ pub fn build_create_payload(repo: &RepoConfig) -> Result<Value, String> {
 
     // Resources
     if let Some(ref res) = repo.defaults.resources {
-        let mut r = serde_json::json!({});
-        if let Some(ref mem) = res.memory {
-            r["memory"] = Value::String(mem.clone());
-        }
-        if let Some(ref cpus) = res.cpus {
-            r["cpus"] = Value::String(cpus.clone());
-        }
-        payload["resources"] = r;
+        payload["resources"] = serde_json::to_value(res).expect("ResourceConfig is serializable");
+    }
+
+    // Security
+    if !repo.security.is_empty() {
+        payload["security"] =
+            serde_json::to_value(&repo.security).expect("AppSecurityConfig is serializable");
     }
 
     // Deploy
@@ -784,6 +799,7 @@ mod tests {
                 kind: "container".to_string(),
                 manifest: None,
                 image: None,
+                command: None,
             },
             health: RepoHealthConfig::default(),
             routing: RepoRoutingConfig::default(),
@@ -794,6 +810,7 @@ mod tests {
             deploy: None,
             remote: crate::repo_config::RemoteConfig::default(),
             needs: BTreeMap::new(),
+            security: AppSecurityConfig::default(),
         };
         overrides(&mut cfg);
         cfg
@@ -804,11 +821,13 @@ mod tests {
             needs: Default::default(),
             name: "testapp".to_string(),
             image: "nginx:latest".to_string(),
+            command: None,
             domain: "testapp.example.com".to_string(),
             port: 8080,
             secret: None,
             env: HashMap::new(),
             resources: ResourceConfig::default(),
+            security: AppSecurityConfig::default(),
             network: crate::config::NetworkConfig::default(),
             health: HealthConfig::default(),
             deploy: DeployConfig::default(),
@@ -1542,5 +1561,136 @@ mod tests {
             .expect("deploy present")
             .apply_to(&mut applied2);
         assert!(applied2.pre_swap_hook().is_none());
+    }
+
+    // ── Security, pids_limit, and command diff + payload tests ───────────────
+
+    fn sample_hardened_security() -> AppSecurityConfig {
+        AppSecurityConfig {
+            user: Some("1000:1000".to_string()),
+            read_only: true,
+            no_new_privileges: true,
+            cap_drop: vec!["ALL".to_string()],
+            tmpfs: vec!["/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000".to_string()],
+        }
+    }
+
+    #[test]
+    fn hardening_set_idempotent_and_remove_diff() {
+        let sec = sample_hardened_security();
+        let cmd = vec!["node".to_string(), "dist/jobs.cjs".to_string()];
+
+        // 1. Set all three on a blank server.
+        let repo = make_repo(|r| {
+            r.app.command = Some(cmd.clone());
+            r.defaults.resources = Some(ResourceConfig {
+                pids_limit: Some(64),
+                ..Default::default()
+            });
+            r.security = sec.clone();
+        });
+        let blank_server = make_server(|_| {});
+        let diff = compute_diff(&repo, &blank_server).unwrap();
+        assert!(diff.changed);
+        assert!(diff.ops.iter().any(|op| op.path() == "/command"));
+        assert!(
+            diff.ops
+                .iter()
+                .any(|op| op.path() == "/resources/pids_limit")
+        );
+        assert!(
+            diff.ops
+                .iter()
+                .any(|op| op.path().to_string().starts_with("/security/"))
+        );
+
+        // 2. Identical server state -> zero diff (idempotent).
+        let matching_server = make_server(|s| {
+            s.command = Some(cmd.clone());
+            s.resources.pids_limit = Some(64);
+            s.security = sec.clone();
+        });
+        let zero = compute_diff(&repo, &matching_server).unwrap();
+        assert!(!zero.changed, "expected zero diff, got {:?}", zero.ops);
+
+        // 3. Removing all three from slip.toml shows explicit diff ops and
+        //    emits explicit clear payload without touching unmanaged memory/cpus.
+        let env_only_repo = make_repo(|r| {
+            r.env.insert("FOO".to_string(), "bar".to_string());
+        });
+        let server_with_mem = make_server(|s| {
+            s.command = Some(cmd.clone());
+            s.resources = ResourceConfig {
+                memory: Some("512m".to_string()),
+                cpus: Some("1.0".to_string()),
+                pids_limit: Some(64),
+            };
+            s.security = sec.clone();
+        });
+        let remove_diff = compute_diff(&env_only_repo, &server_with_mem).unwrap();
+        assert!(remove_diff.changed);
+        assert!(remove_diff.ops.iter().any(|op| op.path() == "/command"));
+        assert!(
+            remove_diff
+                .ops
+                .iter()
+                .any(|op| op.path() == "/resources/pids_limit")
+        );
+        assert!(
+            remove_diff
+                .ops
+                .iter()
+                .any(|op| op.path().to_string().starts_with("/security/"))
+        );
+        // Unmanaged memory/cpus must NOT appear in diff or payload.
+        assert!(
+            !remove_diff
+                .ops
+                .iter()
+                .any(|op| op.path() == "/resources/memory" || op.path() == "/resources/cpus")
+        );
+
+        let update = build_update_payload(&env_only_repo);
+        assert_eq!(update["command"], Value::Null);
+        assert_eq!(update["resources"]["pids_limit"], Value::Null);
+        assert!(update["resources"].get("memory").is_none());
+        assert!(update["resources"].get("cpus").is_none());
+        assert_eq!(update["security"]["read_only"], false);
+        assert_eq!(update["security"]["no_new_privileges"], false);
+        let parsed: crate::api::UpdateAppRequest =
+            serde_json::from_value(update).expect("update payload deserializes");
+        assert_eq!(parsed.command, Some(None));
+        let res = parsed.resources.expect("resources patch present");
+        assert_eq!(res.memory, None);
+        assert_eq!(res.cpus, None);
+        assert_eq!(res.pids_limit, Some(None));
+        assert_eq!(parsed.security, Some(Some(AppSecurityConfig::default())));
+    }
+
+    #[test]
+    fn build_create_payload_includes_security_pids_limit_and_command() {
+        let repo = make_repo(|r| {
+            r.app.image = Some("ghcr.io/org/jobs:v1".to_string());
+            r.app.command = Some(vec!["node".into(), "dist/jobs.cjs".into()]);
+            r.routing.domain = Some("jobs.example.com".to_string());
+            r.defaults.resources = Some(ResourceConfig {
+                memory: Some("256m".into()),
+                cpus: None,
+                pids_limit: Some(64),
+            });
+            r.security = sample_hardened_security();
+        });
+        let payload = build_create_payload(&repo).unwrap();
+        let parsed: crate::api::CreateAppRequest =
+            serde_json::from_value(payload).expect("create payload deserializes");
+        assert_eq!(
+            parsed.command.as_deref(),
+            Some(&["node".to_string(), "dist/jobs.cjs".to_string()][..])
+        );
+        assert_eq!(
+            parsed.resources.as_ref().and_then(|r| r.pids_limit),
+            Some(64)
+        );
+        assert_eq!(parsed.security, Some(sample_hardened_security()));
     }
 }

@@ -131,6 +131,8 @@ pub enum DockerError {
     NoPortAssigned,
     #[error("container {0} is not running after start")]
     ContainerNotRunning(String),
+    #[error("invalid container configuration: {0}")]
+    InvalidConfig(String),
 }
 
 /// Runtime-agnostic errors for container/pod operations.
@@ -161,6 +163,7 @@ impl From<DockerError> for RuntimeError {
             DockerError::PullFailed(msg) => RuntimeError::PullFailed(msg),
             DockerError::NoPortAssigned => RuntimeError::NoPortAssigned,
             DockerError::ContainerNotRunning(id) => RuntimeError::ContainerNotRunning(id),
+            DockerError::InvalidConfig(msg) => RuntimeError::ContainerError(msg),
         }
     }
 }

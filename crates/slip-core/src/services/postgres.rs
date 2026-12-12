@@ -1975,14 +1975,7 @@ mod tests {
         }
         fn create_and_start<'a>(
             &'a self,
-            _app: &'a str,
-            _img: &'a str,
-            _tag: &'a str,
-            _port: u16,
-            _env: Vec<String>,
-            _net: &'a str,
-            _res: &crate::config::ResourceConfig,
-            _vol: &[crate::merge::MergedVolume],
+            _opts: crate::runtime::ContainerStartOptions<'a>,
         ) -> Pin<Box<dyn Future<Output = Result<(String, u16), RuntimeError>> + Send + 'a>>
         {
             Box::pin(async { Err(RuntimeError::Unsupported("not used".into())) })

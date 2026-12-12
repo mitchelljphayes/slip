@@ -295,6 +295,32 @@ pub struct PreviewStatusResponse {
 
 // ─── Management API request/response types ─────────────────────────────────────
 
+/// Deserialize a PATCH field with explicit-clear semantics:
+/// - Key omitted from JSON -> `None` (preserve existing server value)
+/// - Key set to `null` -> `Some(None)` (clear server value to `None`)
+/// - Key set to value -> `Some(Some(v))` (replace server value)
+fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
+/// Partial update payload for `[resources]` on `PATCH /v1/apps/{name}`.
+///
+/// Preserves omitted sibling fields while allowing explicit `null` to clear a
+/// field (e.g. updating `pids_limit` never wipes unmanaged `memory`/`cpus`).
+#[derive(Debug, Default, Deserialize)]
+pub struct ResourcePatch {
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub memory: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub cpus: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub pids_limit: Option<Option<i64>>,
+}
+
 /// Request body for `POST /v1/apps`.
 #[derive(Debug, Deserialize)]
 pub struct CreateAppRequest {
@@ -302,6 +328,9 @@ pub struct CreateAppRequest {
     pub needs: std::collections::BTreeMap<String, crate::needs::Need>,
     pub name: String,
     pub image: String,
+    /// Optional exec-form argv override.
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
     pub domain: String,
     #[serde(default = "default_app_port")]
     pub port: u16,
@@ -309,6 +338,9 @@ pub struct CreateAppRequest {
     #[serde(default)]
     pub env: HashMap<String, String>,
     pub resources: Option<crate::config::ResourceConfig>,
+    /// Typed, downward-only container security hardening (`[security]`).
+    #[serde(default)]
+    pub security: Option<crate::config::AppSecurityConfig>,
     pub network: Option<crate::config::NetworkConfig>,
     pub health: Option<crate::config::HealthConfig>,
     pub deploy: Option<crate::config::DeployConfig>,
@@ -333,11 +365,17 @@ fn default_app_port() -> u16 {
 pub struct UpdateAppRequest {
     pub needs: Option<std::collections::BTreeMap<String, crate::needs::Need>>,
     pub image: Option<String>,
+    /// Optional exec-form argv override (omitted = keep, `null` = clear, array = set).
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub command: Option<Option<Vec<String>>>,
     pub domain: Option<String>,
     pub port: Option<u16>,
     pub secret: Option<String>,
     pub env: Option<HashMap<String, String>>,
-    pub resources: Option<crate::config::ResourceConfig>,
+    pub resources: Option<ResourcePatch>,
+    /// Typed, downward-only container security hardening (omitted = keep, `null` = clear, object = replace).
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub security: Option<Option<crate::config::AppSecurityConfig>>,
     pub network: Option<crate::config::NetworkConfig>,
     pub health: Option<crate::config::HealthConfig>,
     pub deploy: Option<crate::config::DeployUpdate>,
@@ -410,12 +448,19 @@ pub struct AppResponse {
     pub needs: std::collections::BTreeMap<String, crate::needs::Need>,
     pub name: String,
     pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
     pub domain: String,
     pub port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
     pub env: HashMap<String, String>,
     pub resources: crate::config::ResourceConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::config::AppSecurityConfig::is_empty"
+    )]
+    pub security: crate::config::AppSecurityConfig,
     pub network: crate::config::NetworkConfig,
     pub health: crate::config::HealthConfig,
     pub deploy: crate::config::DeployConfig,
@@ -436,12 +481,14 @@ impl From<&AppConfig> for AppResponse {
             needs: cfg.needs.clone(),
             name: cfg.app.name.clone(),
             image: cfg.app.image.clone(),
+            command: cfg.app.command.clone(),
             domain: cfg.routing.domain.clone().unwrap_or_default(),
             port: cfg.routing.port.unwrap_or(0),
             // Don't expose the secret in responses
             secret: None,
             env: cfg.env.clone(),
             resources: cfg.resources.clone(),
+            security: cfg.security.clone(),
             network: cfg.network.clone(),
             health: cfg.health.clone(),
             deploy: cfg.deploy.clone(),
@@ -1069,6 +1116,16 @@ async fn persist_app(state: &AppState, app: &AppConfig) -> Result<(), AppError> 
     }).await.map_err(|_| AppError::Internal("app config writer failed — retry `slip apply`".into()))?
 }
 
+fn validate_app_runtime_config(app: &AppConfig) -> Result<(), AppError> {
+    crate::config::validate_app_command(app.app.command.as_deref())
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    crate::config::validate_resource_config(&app.resources)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    crate::config::validate_security_config(&app.security)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(())
+}
+
 async fn handle_create_app(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateAppRequest>,
@@ -1089,6 +1146,7 @@ async fn handle_create_app(
             name: req.name.clone(),
             image: req.image.clone(),
             secret: req.secret,
+            command: req.command,
         },
         routing: crate::config::RoutingConfig {
             domain: Some(req.domain),
@@ -1101,6 +1159,7 @@ async fn handle_create_app(
         env: req.env,
         env_file: None,
         resources: req.resources.unwrap_or_default(),
+        security: req.security.unwrap_or_default(),
         network: req.network.unwrap_or_default(),
         preview: req.preview,
         volumes: req.volumes.unwrap_or_default(),
@@ -1111,7 +1170,7 @@ async fn handle_create_app(
         crate::config::validate_pre_swap_hook(hook)
             .map_err(|e| AppError::BadRequest(e.to_string()))?;
     }
-
+    validate_app_runtime_config(&app_config)?;
     let _bindings_lease = prepare_bindings(&state, &app_config).await?;
     persist_app(&state, &app_config).await?;
     state
@@ -1176,6 +1235,9 @@ async fn handle_update_app(
         if let Some(image) = req.image {
             updated.app.image = image;
         }
+        if let Some(command) = req.command {
+            updated.app.command = command;
+        }
         if let Some(domain) = req.domain {
             updated.routing.domain = Some(domain);
         }
@@ -1192,7 +1254,18 @@ async fn handle_update_app(
             updated.needs = needs;
         }
         if let Some(resources) = req.resources {
-            updated.resources = resources;
+            if let Some(memory) = resources.memory {
+                updated.resources.memory = memory;
+            }
+            if let Some(cpus) = resources.cpus {
+                updated.resources.cpus = cpus;
+            }
+            if let Some(pids_limit) = resources.pids_limit {
+                updated.resources.pids_limit = pids_limit;
+            }
+        }
+        if let Some(security) = req.security {
+            updated.security = security.unwrap_or_default();
         }
         if let Some(network) = req.network {
             updated.network = network;
@@ -1223,7 +1296,7 @@ async fn handle_update_app(
         crate::config::validate_pre_swap_hook(hook)
             .map_err(|e| AppError::BadRequest(e.to_string()))?;
     }
-
+    validate_app_runtime_config(&updated_config)?;
     let _bindings_lease = prepare_bindings(&state, &updated_config).await?;
     persist_app(&state, &updated_config).await?;
     state
@@ -3730,6 +3803,7 @@ mod tests {
                 name: APP_NAME.to_string(),
                 image: APP_IMAGE.to_string(),
                 secret: secret.map(|s| s.to_string()),
+                command: None,
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
@@ -3742,6 +3816,7 @@ mod tests {
             env: HashMap::new(),
             env_file: None,
             resources: ResourceConfig::default(),
+            security: crate::config::AppSecurityConfig::default(),
             network: NetworkConfig::default(),
             preview: None,
             volumes: Vec::new(),
@@ -8791,5 +8866,216 @@ timeout = "90s"
             after_remove.deploy.timeout,
             Some(std::time::Duration::from_secs(180))
         );
+    }
+
+    // ── App hardening / pids_limit / command API tests ───────────────────────
+
+    async fn send_json_request(
+        state: &Arc<AppState>,
+        method: &str,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", auth_header(GLOBAL_SECRET))
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let resp = build_router(state.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn test_create_and_patch_app_hardening_preserves_siblings_and_clears_cleanly() {
+        let state = create_test_state();
+
+        // 1. POST /v1/apps with full [security], resources (memory + cpus + pids_limit), command.
+        let (status, created) = send_json_request(
+            &state,
+            "POST",
+            "/v1/apps",
+            serde_json::json!({
+                "name": "jobs",
+                "image": "ghcr.io/org/jobs",
+                "domain": "jobs.example.com",
+                "port": 3000,
+                "command": ["node", "dist/jobs.cjs"],
+                "resources": { "memory": "512m", "cpus": "1.0", "pids_limit": 64 },
+                "security": {
+                    "user": "1000:1000",
+                    "read_only": true,
+                    "no_new_privileges": true,
+                    "cap_drop": ["ALL"],
+                    "tmpfs": ["/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000"]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "body: {created}");
+        assert_eq!(
+            created["command"],
+            serde_json::json!(["node", "dist/jobs.cjs"])
+        );
+        assert_eq!(created["resources"]["pids_limit"], 64);
+        assert_eq!(created["security"]["read_only"], true);
+
+        // 2. Partial resources PATCH (pids_limit only) MUST preserve memory & cpus,
+        //    security, and command.
+        let (status, patched) = send_json_request(
+            &state,
+            "PATCH",
+            "/v1/apps/jobs",
+            serde_json::json!({ "resources": { "pids_limit": 128 } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {patched}");
+        assert_eq!(patched["resources"]["memory"], "512m");
+        assert_eq!(patched["resources"]["cpus"], "1.0");
+        assert_eq!(patched["resources"]["pids_limit"], 128);
+        assert_eq!(
+            patched["command"],
+            serde_json::json!(["node", "dist/jobs.cjs"])
+        );
+        assert_eq!(patched["security"]["user"], "1000:1000");
+
+        // 3. Direct env-only PATCH MUST preserve memory, cpus, pids_limit, security, command.
+        let (status, patched) = send_json_request(
+            &state,
+            "PATCH",
+            "/v1/apps/jobs",
+            serde_json::json!({ "env": { "LOG_LEVEL": "info" } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {patched}");
+        assert_eq!(patched["env"]["LOG_LEVEL"], "info");
+        assert_eq!(patched["resources"]["memory"], "512m");
+        assert_eq!(patched["resources"]["cpus"], "1.0");
+        assert_eq!(patched["resources"]["pids_limit"], 128);
+        assert_eq!(
+            patched["command"],
+            serde_json::json!(["node", "dist/jobs.cjs"])
+        );
+        assert_eq!(patched["security"]["read_only"], true);
+
+        // 3b. Direct PATCH with `"security": null` clears security to default,
+        //     then restore it for the slip apply round-trip check below.
+        let (status, nulled) = send_json_request(
+            &state,
+            "PATCH",
+            "/v1/apps/jobs",
+            serde_json::json!({ "security": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {nulled}");
+        assert!(nulled.get("security").is_none());
+        let (status, patched) = send_json_request(
+            &state,
+            "PATCH",
+            "/v1/apps/jobs",
+            serde_json::json!({
+                "security": {
+                    "user": "1000:1000",
+                    "read_only": true,
+                    "no_new_privileges": true,
+                    "cap_drop": ["ALL"],
+                    "tmpfs": ["/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000"]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {patched}");
+
+        // 4. `slip apply` round-trip removing security, pids_limit, command via
+        //    build_update_payload: clears those three while preserving unmanaged memory & cpus,
+        //    and re-running compute_diff yields zero diff.
+        let env_only_repo: crate::repo_config::RepoConfig = toml::from_str(
+            r#"
+[app]
+name = "jobs"
+
+[env]
+LOG_LEVEL = "debug"
+"#,
+        )
+        .unwrap();
+        let before: AppResponse = serde_json::from_value(patched).unwrap();
+        let diff = crate::diff::compute_diff(&env_only_repo, &before).unwrap();
+        assert!(diff.changed);
+        assert!(diff.ops.iter().any(|op| op.path() == "/command"));
+        assert!(
+            diff.ops
+                .iter()
+                .any(|op| op.path() == "/resources/pids_limit")
+        );
+        assert!(
+            diff.ops
+                .iter()
+                .any(|op| op.path().to_string().starts_with("/security/"))
+        );
+
+        let update_payload = crate::diff::build_update_payload(&env_only_repo);
+        let (status, cleared_val) =
+            send_json_request(&state, "PATCH", "/v1/apps/jobs", update_payload).await;
+        assert_eq!(status, StatusCode::OK, "body: {cleared_val}");
+        assert_eq!(cleared_val["resources"]["memory"], "512m");
+        assert_eq!(cleared_val["resources"]["cpus"], "1.0");
+        assert!(cleared_val["resources"].get("pids_limit").is_none());
+        assert!(cleared_val.get("command").is_none());
+        assert!(cleared_val.get("security").is_none());
+
+        let after: AppResponse = serde_json::from_value(cleared_val).unwrap();
+        let post_diff = crate::diff::compute_diff(&env_only_repo, &after).unwrap();
+        assert!(
+            !post_diff.changed,
+            "expected zero diff after apply, got {:?}",
+            post_diff.ops
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_and_patch_reject_invalid_hardening_configs() {
+        let state = create_test_state();
+
+        for invalid_body in [
+            serde_json::json!({
+                "name": "bad-pids",
+                "image": "img",
+                "domain": "bad.example.com",
+                "resources": { "pids_limit": 0 }
+            }),
+            serde_json::json!({
+                "name": "bad-cmd",
+                "image": "img",
+                "domain": "bad.example.com",
+                "command": []
+            }),
+            serde_json::json!({
+                "name": "bad-sec",
+                "image": "img",
+                "domain": "bad.example.com",
+                "security": { "user": "root user" }
+            }),
+        ] {
+            let (status, _) = send_json_request(&state, "POST", "/v1/apps", invalid_body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        // Invalid PATCH returns 400 and does not mutate existing app state.
+        let (status, _) = send_json_request(
+            &state,
+            "PATCH",
+            &format!("/v1/apps/{APP_NAME}"),
+            serde_json::json!({ "security": { "tmpfs": ["/tmp/../etc"] } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(state.apps.read().await[APP_NAME].security.is_empty());
     }
 }
