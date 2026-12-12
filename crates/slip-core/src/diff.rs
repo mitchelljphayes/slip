@@ -24,6 +24,7 @@ use crate::repo_config::RepoConfig;
 struct Pushable {
     image: Option<String>,
     domain: Option<String>,
+    listen: Option<String>,
     port: Option<u16>,
     health: PushableHealth,
     resources: PushableResources,
@@ -67,7 +68,10 @@ struct PushableVolume {
 
 #[derive(Debug, Serialize)]
 struct PushableRoute {
-    hostname: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listen: Option<String>,
     port: Option<u16>,
 }
 
@@ -79,10 +83,75 @@ struct PushableNeed {
 
 // ─── Normalization ────────────────────────────────────────────────────────────
 
+fn repo_has_route_targets(cfg: &RepoConfig) -> bool {
+    !cfg.routing.routes.is_empty()
+        && cfg.routing.routes.iter().all(|r| {
+            r.kind != "worker"
+                && (r.hostname.as_deref().is_some_and(|h| !h.is_empty())
+                    || r.listen.as_deref().is_some_and(|l| !l.is_empty()))
+        })
+}
+
+fn repo_routes_to_json(cfg: &RepoConfig) -> Vec<Value> {
+    cfg.routing
+        .routes
+        .iter()
+        .map(|r| {
+            let mut obj = serde_json::Map::new();
+            if let Some(ref h) = r.hostname
+                && !h.is_empty()
+            {
+                obj.insert("hostname".to_string(), Value::String(h.clone()));
+            }
+            if let Some(ref l) = r.listen
+                && !l.is_empty()
+            {
+                obj.insert("listen".to_string(), Value::String(l.clone()));
+            }
+            if let Some(p) = r.port {
+                obj.insert("port".to_string(), Value::Number(p.into()));
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
 fn repo_pushable(cfg: &RepoConfig) -> Pushable {
+    let has_route_targets = repo_has_route_targets(cfg);
+    let (domain, listen, routes) = if has_route_targets {
+        (
+            None,
+            None,
+            cfg.routing
+                .routes
+                .iter()
+                .map(|r| PushableRoute {
+                    hostname: r.hostname.as_ref().filter(|h| !h.is_empty()).cloned(),
+                    listen: r.listen.as_ref().filter(|l| !l.is_empty()).cloned(),
+                    port: r.port,
+                })
+                .collect(),
+        )
+    } else {
+        (
+            cfg.routing
+                .domain
+                .as_ref()
+                .filter(|d| !d.is_empty())
+                .cloned(),
+            cfg.routing
+                .listen
+                .as_ref()
+                .filter(|l| !l.is_empty())
+                .cloned(),
+            Vec::new(),
+        )
+    };
+
     Pushable {
         image: cfg.app.image.clone(),
-        domain: cfg.routing.domain.clone(),
+        domain,
+        listen,
         port: cfg.routing.port,
         health: PushableHealth {
             path: cfg.health.path.clone(),
@@ -134,7 +203,7 @@ fn repo_pushable(cfg: &RepoConfig) -> Pushable {
                 read_only: v.read_only,
             })
             .collect(),
-        routes: Vec::new(), // repo doesn't carry hostname — routes are server-side
+        routes,
         needs: cfg
             .needs
             .iter()
@@ -151,7 +220,7 @@ fn repo_pushable(cfg: &RepoConfig) -> Pushable {
 }
 
 fn server_pushable(resp: &AppResponse) -> Pushable {
-    // Normalize domain/port defaults: "" and 0 mean "unset"
+    // Normalize domain/listen/port defaults: "" and 0 mean "unset"
     let port = if resp.port == 0 {
         None
     } else {
@@ -162,10 +231,12 @@ fn server_pushable(resp: &AppResponse) -> Pushable {
     } else {
         Some(resp.domain.clone())
     };
+    let listen = resp.listen.as_ref().filter(|l| !l.is_empty()).cloned();
 
     Pushable {
         image: Some(resp.image.clone()),
         domain,
+        listen,
         port,
         health: PushableHealth {
             path: resp.health.path.clone(),
@@ -211,7 +282,8 @@ fn server_pushable(resp: &AppResponse) -> Pushable {
             .routes
             .iter()
             .map(|r| PushableRoute {
-                hostname: r.hostname.clone(),
+                hostname: r.hostname.as_ref().filter(|h| !h.is_empty()).cloned(),
+                listen: r.listen.as_ref().filter(|l| !l.is_empty()).cloned(),
                 port: r.port,
             })
             .collect(),
@@ -240,9 +312,17 @@ fn normalize_server_to_repo(repo: &Pushable, server: &mut Pushable) {
     if repo.image.is_none() {
         server.image = None;
     }
-    // Domain: if repo has None, server should also be None (unmanaged)
-    if repo.domain.is_none() {
+    // Routing targets (domain / listen / routes): if the repo specifies NONE of
+    // them, server-side routing is unmanaged (preserve without diffing). When
+    // the repo DOES specify any routing target, leave the server's routing
+    // fields intact so switching domain <-> listen or single <-> multi-route
+    // diffs cleanly.
+    let repo_manages_routing =
+        repo.domain.is_some() || repo.listen.is_some() || !repo.routes.is_empty();
+    if !repo_manages_routing {
         server.domain = None;
+        server.listen = None;
+        server.routes.clear();
     }
     // Port: if repo has None, server should also be None (no diff)
     if repo.port.is_none() {
@@ -489,9 +569,23 @@ pub fn build_update_payload(repo: &RepoConfig) -> Value {
         payload["image"] = Value::String(image.clone());
     }
 
-    // Domain
-    if let Some(ref domain) = repo.routing.domain {
-        payload["domain"] = Value::String(domain.clone());
+    // Routing targets: only sent when explicitly declared in repo config so
+    // unrelated updates (e.g. env-only apply) preserve server-configured routes.
+    if repo_has_route_targets(repo) {
+        payload["routes"] = Value::Array(repo_routes_to_json(repo));
+    } else {
+        let domain = repo.routing.domain.as_deref().filter(|d| !d.is_empty());
+        let listen = repo.routing.listen.as_deref().filter(|l| !l.is_empty());
+        if let Some(d) = domain {
+            payload["domain"] = Value::String(d.to_string());
+        }
+        if let Some(l) = listen {
+            payload["listen"] = Value::String(l.to_string());
+        }
+        if domain.is_some() || listen.is_some() {
+            // Switching from multi-route to single-route clears server routes.
+            payload["routes"] = Value::Array(Vec::new());
+        }
     }
 
     // Port
@@ -624,24 +718,60 @@ pub fn build_update_payload(repo: &RepoConfig) -> Value {
 
 /// Build a `CreateAppRequest` JSON payload from repo config fields.
 ///
-/// Returns an error if required fields (`image`, `domain`) are missing.
-/// The repo config's `[app] image` and `[routing] domain` fields are used.
+/// Returns an error if required fields (`image`, and one of `domain`, `listen`,
+/// or `[[routing.routes]]`) are missing or invalid.
 pub fn build_create_payload(repo: &RepoConfig) -> Result<Value, String> {
     let image = repo.app.image.as_deref().unwrap_or("");
-    let domain = repo.routing.domain.as_deref().unwrap_or("");
+    let domain = repo.routing.domain.as_deref().filter(|d| !d.is_empty());
+    let listen = repo.routing.listen.as_deref().filter(|l| !l.is_empty());
+    let has_routes = repo_has_route_targets(repo);
 
     if image.is_empty() {
         return Err(format!(
             "cannot create app '{}': slip.toml is missing [app] image — \
-             add `image = \"ghcr.io/you/{}\"` (and [routing] domain) \
+             add `image = \"ghcr.io/you/{}\"` (and [routing] domain or listen) \
              or register the app first with the API",
             repo.app.name, repo.app.name
         ));
     }
-    if domain.is_empty() {
+    if domain.is_some() && listen.is_some() {
         return Err(format!(
-            "cannot create app '{}': slip.toml is missing [routing] domain — \
-             add `domain = \"{}.example.com\"` under [routing] \
+            "cannot create app '{}': [routing] sets both domain and listen — \
+             they are mutually exclusive",
+            repo.app.name
+        ));
+    }
+    if let Some(l) = listen {
+        crate::config::parse_loopback_listen_addr(l).map_err(|e| e.to_string())?;
+    }
+    if has_routes {
+        let mut seen_listen = std::collections::HashSet::new();
+        for (i, r) in repo.routing.routes.iter().enumerate() {
+            let has_host = r.hostname.as_deref().is_some_and(|h| !h.is_empty());
+            let listen_val = r.listen.as_deref().filter(|l| !l.is_empty());
+            if has_host && listen_val.is_some() {
+                return Err(format!(
+                    "cannot create app '{}': routing.routes[{i}] sets both hostname and listen — \
+                     they are mutually exclusive",
+                    repo.app.name
+                ));
+            }
+            if let Some(l) = listen_val {
+                let addr =
+                    crate::config::parse_loopback_listen_addr(l).map_err(|e| e.to_string())?;
+                if !seen_listen.insert(addr) {
+                    return Err(format!(
+                        "cannot create app '{}': duplicate routing.routes listen address '{addr}'",
+                        repo.app.name
+                    ));
+                }
+            }
+        }
+    }
+    if !has_routes && domain.is_none() && listen.is_none() {
+        return Err(format!(
+            "cannot create app '{}': slip.toml is missing [routing] domain (or listen / [[routing.routes]]) — \
+             add `domain = \"{}.example.com\"` or `listen = \"127.0.0.1:14889\"` under [routing] \
              or register the app first with the API",
             repo.app.name, repo.app.name
         ));
@@ -650,8 +780,18 @@ pub fn build_create_payload(repo: &RepoConfig) -> Result<Value, String> {
     let mut payload = serde_json::json!({
         "name": repo.app.name,
         "image": image,
-        "domain": domain,
     });
+
+    if has_routes {
+        payload["routes"] = Value::Array(repo_routes_to_json(repo));
+    } else {
+        if let Some(d) = domain {
+            payload["domain"] = Value::String(d.to_string());
+        }
+        if let Some(l) = listen {
+            payload["listen"] = Value::String(l.to_string());
+        }
+    }
 
     if let Some(port) = repo.routing.port {
         payload["port"] = Value::Number(port.into());
@@ -805,6 +945,7 @@ mod tests {
             name: "testapp".to_string(),
             image: "nginx:latest".to_string(),
             domain: "testapp.example.com".to_string(),
+            listen: None,
             port: 8080,
             secret: None,
             env: HashMap::new(),
@@ -1542,5 +1683,203 @@ mod tests {
             .expect("deploy present")
             .apply_to(&mut applied2);
         assert!(applied2.pre_swap_hook().is_none());
+    }
+
+    // ── Loopback listen diff & payload tests ──────────────────────────────────
+
+    #[test]
+    fn env_only_apply_preserves_server_listen_and_routes() {
+        // Server has routing.listen configured; repo only changes env.
+        let repo = make_repo(|r| {
+            r.env.insert("LOG_LEVEL".to_string(), "info".to_string());
+        });
+        let server = make_server(|s| {
+            s.domain = String::new();
+            s.listen = Some("127.0.0.1:14889".to_string());
+        });
+
+        let diff = compute_diff(&repo, &server).unwrap();
+        assert!(diff.changed);
+        assert!(
+            diff.ops
+                .iter()
+                .all(|op| op.path().as_str().starts_with("/env")),
+            "env-only apply must not emit routing ops, got: {:?}",
+            diff.ops
+        );
+
+        let payload = build_update_payload(&repo);
+        assert!(payload.get("domain").is_none());
+        assert!(payload.get("listen").is_none());
+        assert!(payload.get("routes").is_none());
+    }
+
+    #[test]
+    fn diff_switch_domain_to_listen_and_back() {
+        // Switch domain -> listen
+        let repo_listen = make_repo(|r| {
+            r.routing.listen = Some("127.0.0.1:14889".to_string());
+            r.routing.port = Some(3000);
+        });
+        let server_domain = make_server(|s| {
+            s.domain = "app.example.com".to_string();
+            s.listen = None;
+            s.port = 3000;
+        });
+        let diff = compute_diff(&repo_listen, &server_domain).unwrap();
+        assert!(diff.changed);
+        assert!(
+            diff.ops.iter().any(|op| op.path() == "/listen"),
+            "switching domain->listen must diff /listen: {:?}",
+            diff.ops
+        );
+        assert!(
+            diff.ops.iter().any(|op| op.path() == "/domain"),
+            "switching domain->listen must diff /domain: {:?}",
+            diff.ops
+        );
+        let payload = build_update_payload(&repo_listen);
+        assert_eq!(payload["listen"], "127.0.0.1:14889");
+        assert!(payload.get("domain").is_none());
+        let parsed: crate::api::UpdateAppRequest =
+            serde_json::from_value(payload).expect("valid UpdateAppRequest");
+        assert_eq!(parsed.listen.as_deref(), Some("127.0.0.1:14889"));
+
+        // Switch listen -> domain
+        let repo_domain = make_repo(|r| {
+            r.routing.domain = Some("app.example.com".to_string());
+            r.routing.port = Some(3000);
+        });
+        let server_listen = make_server(|s| {
+            s.domain = String::new();
+            s.listen = Some("127.0.0.1:14889".to_string());
+            s.port = 3000;
+        });
+        let diff_back = compute_diff(&repo_domain, &server_listen).unwrap();
+        assert!(diff_back.changed);
+        assert!(diff_back.ops.iter().any(|op| op.path() == "/domain"));
+        assert!(diff_back.ops.iter().any(|op| op.path() == "/listen"));
+    }
+
+    #[test]
+    fn build_create_payload_with_listen_succeeds_and_deserializes() {
+        let repo = make_repo(|r| {
+            r.app.image = Some("ghcr.io/org/app:latest".to_string());
+            r.routing.listen = Some("127.0.0.1:14889".to_string());
+            r.routing.port = Some(3000);
+        });
+        let payload = build_create_payload(&repo).unwrap();
+        assert_eq!(payload["listen"], "127.0.0.1:14889");
+        assert!(payload.get("domain").is_none());
+        let parsed: crate::api::CreateAppRequest =
+            serde_json::from_value(payload).expect("valid CreateAppRequest");
+        assert_eq!(parsed.listen.as_deref(), Some("127.0.0.1:14889"));
+        assert!(parsed.domain.is_none());
+    }
+
+    #[test]
+    fn diff_multi_route_listen_routes() {
+        let repo = make_repo(|r| {
+            r.routing.routes = vec![crate::repo_config::RepoRouteEntry {
+                hostname: None,
+                listen: Some("127.0.0.1:14889".to_string()),
+                port: Some(3000),
+                container: None,
+                kind: "http".to_string(),
+            }];
+        });
+        let server = make_server(|s| {
+            s.domain = String::new();
+            s.listen = None;
+            s.routes = vec![crate::config::RouteEntry {
+                hostname: None,
+                listen: Some("127.0.0.1:14889".to_string()),
+                port: Some(3000),
+                tls: None,
+            }];
+        });
+        let diff = compute_diff(&repo, &server).unwrap();
+        assert!(
+            !diff.changed,
+            "matching multi-route listen should produce no diff, ops: {:?}",
+            diff.ops
+        );
+    }
+
+    #[test]
+    fn mixed_http_and_worker_routes_leave_server_routing_unmanaged() {
+        let repo = make_repo(|r| {
+            r.routing.routes = vec![
+                crate::repo_config::RepoRouteEntry {
+                    hostname: Some("stat-stream.example.com".to_string()),
+                    listen: None,
+                    port: Some(8000),
+                    container: Some("web".to_string()),
+                    kind: "http".to_string(),
+                },
+                crate::repo_config::RepoRouteEntry {
+                    hostname: None,
+                    listen: None,
+                    port: Some(0),
+                    container: Some("worker".to_string()),
+                    kind: "worker".to_string(),
+                },
+            ];
+            r.env.insert("LOG_LEVEL".to_string(), "debug".to_string());
+        });
+        let server = make_server(|s| {
+            s.domain = "stat-stream.example.com".to_string();
+            s.listen = None;
+        });
+
+        let diff = compute_diff(&repo, &server).unwrap();
+        assert!(diff.changed);
+        assert!(
+            diff.ops
+                .iter()
+                .all(|op| op.path().as_str().starts_with("/env")),
+            "mixed HTTP+worker pod routes must not emit routing ops, got: {:?}",
+            diff.ops
+        );
+        let payload = build_update_payload(&repo);
+        assert!(payload.get("routes").is_none());
+    }
+
+    #[test]
+    fn build_create_payload_validates_route_listen_addrs() {
+        let bad_repo = make_repo(|r| {
+            r.app.image = Some("ghcr.io/org/app:latest".to_string());
+            r.routing.routes = vec![crate::repo_config::RepoRouteEntry {
+                hostname: None,
+                listen: Some("0.0.0.0:14889".to_string()),
+                port: Some(3000),
+                container: None,
+                kind: "http".to_string(),
+            }];
+        });
+        let err = build_create_payload(&bad_repo).unwrap_err();
+        assert!(err.contains("loopback"), "unexpected error: {err}");
+
+        let dup_repo = make_repo(|r| {
+            r.app.image = Some("ghcr.io/org/app:latest".to_string());
+            r.routing.routes = vec![
+                crate::repo_config::RepoRouteEntry {
+                    hostname: None,
+                    listen: Some("127.0.0.1:14889".to_string()),
+                    port: Some(3000),
+                    container: None,
+                    kind: "http".to_string(),
+                },
+                crate::repo_config::RepoRouteEntry {
+                    hostname: None,
+                    listen: Some("127.0.0.1:14889".to_string()),
+                    port: Some(3001),
+                    container: None,
+                    kind: "http".to_string(),
+                },
+            ];
+        });
+        let err = build_create_payload(&dup_repo).unwrap_err();
+        assert!(err.contains("duplicate"), "unexpected error: {err}");
     }
 }

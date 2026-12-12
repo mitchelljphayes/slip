@@ -161,10 +161,7 @@ async fn set_and_remove_routes_on_real_caddy() {
     client.bootstrap().await.expect("bootstrap should succeed");
 
     // Set a route for "app1".
-    let routes = vec![Route {
-        hostname: "a.example.com".to_string(),
-        port: 8080,
-    }];
+    let routes = vec![Route::hostname("a.example.com", 8080)];
     client
         .set_routes("app1", &routes)
         .await
@@ -214,6 +211,7 @@ fn test_app_config(name: &str, domain: &str) -> AppConfig {
         },
         routing: RoutingConfig {
             domain: Some(domain.to_string()),
+            listen: None,
             port: Some(80),
             routes: vec![],
             tls: None,
@@ -845,5 +843,332 @@ async fn tls_upsert_patch_in_place_preserves_ordering_on_real_caddy() {
     assert_eq!(
         after[2], foreign_ts_before,
         "foreign Tailscale at index 2 unchanged"
+    );
+}
+
+// ── Loopback listen routing real-Caddy contract tests ────────────────────────
+
+/// Start a tiny HTTP backend on an ephemeral loopback port that always replies
+/// with `body`.
+async fn start_stub_backend(body: &'static str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub backend");
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let resp = resp.clone();
+            tokio::spawn(async move {
+                // Drain the request headers before closing so Linux does not
+                // send a TCP RST back to Caddy's reverse_proxy transport.
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// Real-Caddy contract: loopback listener creation, blue-green upstream swap,
+/// foreign server preservation, listener conflict detection, and route removal.
+#[tokio::test]
+#[ignore]
+async fn loopback_listen_blue_green_conflict_and_remove_on_real_caddy() {
+    let guard = start_caddy();
+    let client = CaddyClient::new(guard.base_url.clone());
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // 1. Seed a pre-existing foreign Caddy server on its own loopback port.
+    let foreign_port = free_port();
+    let foreign_listen = format!("127.0.0.1:{foreign_port}");
+    let seed_cfg = serde_json::json!({
+        "admin": { "listen": guard.base_url.trim_start_matches("http://") },
+        "apps": {
+            "http": {
+                "servers": {
+                    "foreign_srv": {
+                        "listen": [foreign_listen],
+                        "automatic_https": { "disable": true },
+                        "routes": [{
+                            "handle": [{
+                                "handler": "static_response",
+                                "body": "foreign-ok"
+                            }]
+                        }]
+                    }
+                }
+            }
+        }
+    });
+    let load_resp = http
+        .post(format!("{}/load", guard.base_url))
+        .json(&seed_cfg)
+        .send()
+        .await
+        .expect("seed foreign server");
+    assert!(
+        load_resp.status().is_success(),
+        "seeding foreign server failed: {}",
+        load_resp.status()
+    );
+
+    // 2. Start two real HTTP backends (blue and green) and allocate a loopback listen port.
+    let blue_port = start_stub_backend("backend-blue").await;
+    let green_port = start_stub_backend("backend-green").await;
+    let listen_port = free_port();
+    let listen_addr: std::net::SocketAddr = format!("127.0.0.1:{listen_port}").parse().unwrap();
+
+    // 3. Create loopback listener route -> backend #1 (blue).
+    client
+        .set_routes("loopapp", &[Route::listen(listen_addr, blue_port)])
+        .await
+        .expect("set_routes for loopback blue should succeed");
+
+    // Verify server JSON shape and automatic_https disabled.
+    let srv_json: serde_json::Value = http
+        .get(format!(
+            "{}/config/apps/http/servers/slip-listen-loopapp-0",
+            guard.base_url
+        ))
+        .send()
+        .await
+        .expect("GET loopback server")
+        .json()
+        .await
+        .expect("loopback server JSON");
+    assert_eq!(
+        srv_json["listen"],
+        serde_json::json!([listen_addr.to_string()])
+    );
+    assert_eq!(
+        srv_json["automatic_https"]["disable"],
+        serde_json::json!(true)
+    );
+
+    // Verify real HTTP traffic reaches backend #1 (blue).
+    let blue_body = http
+        .get(format!("http://127.0.0.1:{listen_port}/"))
+        .send()
+        .await
+        .expect("HTTP GET loopback blue")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(blue_body, "backend-blue");
+
+    // Verify pre-existing foreign server still responds untouched.
+    let foreign_body = http
+        .get(format!("http://127.0.0.1:{foreign_port}/"))
+        .send()
+        .await
+        .expect("HTTP GET foreign server")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(foreign_body, "foreign-ok");
+
+    // 4. Blue-green swap to backend #2 (green) via set_routes.
+    client
+        .set_routes("loopapp", &[Route::listen(listen_addr, green_port)])
+        .await
+        .expect("set_routes blue-green swap should succeed");
+
+    let green_body = http
+        .get(format!("http://127.0.0.1:{listen_port}/"))
+        .send()
+        .await
+        .expect("HTTP GET loopback green")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(green_body, "backend-green");
+
+    // 5. Foreign listener conflict must return CaddyError::ListenerConflict.
+    let foreign_addr: std::net::SocketAddr = foreign_listen.parse().unwrap();
+    let conflict_err = client
+        .set_routes("conflicting", &[Route::listen(foreign_addr, green_port)])
+        .await
+        .expect_err("foreign listener conflict must fail");
+    match conflict_err {
+        slip_core::CaddyError::ListenerConflict { server, listener } => {
+            assert_eq!(server, "foreign_srv");
+            assert_eq!(listener, foreign_listen);
+        }
+        other => panic!("expected ListenerConflict, got: {other}"),
+    }
+
+    // 6. remove_routes deletes slip-listen-loopapp-0 and preserves foreign_srv.
+    client
+        .remove_routes("loopapp", 1)
+        .await
+        .expect("remove_routes should delete loopback server");
+
+    let after_del = http
+        .get(format!(
+            "{}/config/apps/http/servers/slip-listen-loopapp-0",
+            guard.base_url
+        ))
+        .send()
+        .await
+        .expect("GET deleted loopback server");
+    let del_is_gone = !after_del.status().is_success()
+        || after_del
+            .json::<serde_json::Value>()
+            .await
+            .map(|v| v.is_null())
+            .unwrap_or(true);
+    assert!(del_is_gone, "slip-listen-loopapp-0 must be deleted");
+
+    // Foreign server is still serving.
+    let foreign_after = http
+        .get(format!("http://127.0.0.1:{foreign_port}/"))
+        .send()
+        .await
+        .expect("HTTP GET foreign server after remove")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(foreign_after, "foreign-ok");
+}
+
+/// Real-Caddy contract: fresh Caddy (no `apps` tree) + listen-address change +
+/// reconcile self-healing after a Caddy restart for a loopback-routed app.
+#[tokio::test]
+#[ignore]
+async fn loopback_listen_fresh_caddy_addr_change_and_reconcile_restart() {
+    let guard = start_caddy();
+    let client = CaddyClient::new(guard.base_url.clone());
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let backend_port = start_stub_backend("loop-fresh-ok").await;
+    let port1 = free_port();
+    let port2 = free_port();
+    let addr1: std::net::SocketAddr = format!("127.0.0.1:{port1}").parse().unwrap();
+    let addr2: std::net::SocketAddr = format!("127.0.0.1:{port2}").parse().unwrap();
+
+    // 1. Create on fresh Caddy (no bootstrap, no apps.http.servers yet).
+    client
+        .set_routes("freshloop", &[Route::listen(addr1, backend_port)])
+        .await
+        .expect("set_routes on fresh Caddy should succeed");
+
+    // Admin block preserved and no :443 slip server created.
+    let root: serde_json::Value = http
+        .get(format!("{}/config/", guard.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(root.get("admin").is_some(), "admin block must be preserved");
+    assert!(
+        root.pointer("/apps/http/servers/slip").is_none(),
+        "loopback-only setup must not claim :443"
+    );
+
+    let body1 = http
+        .get(format!("http://127.0.0.1:{port1}/"))
+        .send()
+        .await
+        .expect("GET on addr1")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body1, "loop-fresh-ok");
+
+    // 2. Change listen address from addr1 -> addr2 in place.
+    client
+        .set_routes("freshloop", &[Route::listen(addr2, backend_port)])
+        .await
+        .expect("changing listen address should succeed");
+
+    let body2 = http
+        .get(format!("http://127.0.0.1:{port2}/"))
+        .send()
+        .await
+        .expect("GET on addr2")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body2, "loop-fresh-ok");
+
+    // Restart Caddy and reconcile: loopback route self-heals without :443 or TLS policies.
+    drop(guard);
+    let guard2 = start_caddy();
+    let client2 = CaddyClient::new(guard2.base_url.clone());
+
+    let mut cfg = test_app_config("freshloop", "unused");
+    cfg.routing = RoutingConfig {
+        domain: None,
+        listen: Some(addr2.to_string()),
+        port: Some(80),
+        routes: vec![],
+        tls: None,
+    };
+    let mut apps = HashMap::new();
+    apps.insert("freshloop".to_string(), cfg);
+    let mut states = HashMap::new();
+    states.insert(
+        "freshloop".to_string(),
+        AppRuntimeState {
+            status: AppStatus::Running,
+            current_port: Some(backend_port),
+            current_routes: vec![slip_core::deploy::RouteState {
+                hostname: String::new(),
+                listen: Some(addr2.to_string()),
+                port: backend_port,
+            }],
+            ..Default::default()
+        },
+    );
+    let ctx = ReconcileContext {
+        caddy: client2,
+        app_states: states,
+        apps,
+        preview: None,
+        caddy_tls: None,
+        deploy: None,
+        listen_addr: "127.0.0.1:7890".to_string(),
+        acme_email: None,
+        acme_ca: None,
+        services: None,
+    };
+
+    let summary = reconcile_tick(&ctx, &default_backoff()).await;
+    assert_eq!(summary.routes_total, 1);
+    assert_eq!(summary.routes_ok, 1);
+    assert_eq!(summary.routes_failed, 0);
+
+    let body_after_restart = http
+        .get(format!("http://127.0.0.1:{port2}/"))
+        .send()
+        .await
+        .expect("GET after Caddy restart reconcile")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body_after_restart, "loop-fresh-ok");
+
+    // Verify no TLS policies were created for loopback route.
+    let policies = fetch_tls_policies(&guard2.base_url).await;
+    assert!(
+        policies.is_empty(),
+        "no TLS policies should exist for loopback routes"
     );
 }

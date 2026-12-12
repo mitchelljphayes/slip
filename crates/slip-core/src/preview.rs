@@ -1165,10 +1165,7 @@ pub(crate) async fn execute_preview_deploy_inner(
         && let Err(e) = caddy
             .set_routes(
                 &preview_app_name,
-                &[Route {
-                    hostname: domain.clone(),
-                    port: host_port,
-                }],
+                &[Route::hostname(domain.clone(), host_port)],
             )
             .await
     {
@@ -1860,6 +1857,17 @@ mod tests {
             self.remove_route_count.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(()) })
         }
+
+        fn remove_route_range<'a>(
+            &'a self,
+            _app_name: &'a str,
+            _start: usize,
+            _end: usize,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CaddyError>> + Send + 'a>>
+        {
+            self.remove_route_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
     }
 
     // ── Mock: HealthCheck ─────────────────────────────────────────────────────
@@ -1954,6 +1962,7 @@ mod tests {
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
+                listen: None,
                 port: Some(3000),
                 routes: vec![],
                 tls: None,

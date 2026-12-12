@@ -199,29 +199,43 @@ async fn main() -> anyhow::Result<()> {
         anyhow::anyhow!("network error: {e}")
     })?;
 
-    match caddy.bootstrap().await {
-        Ok(()) => {}
-        Err(slip_core::CaddyError::ListenerConflict { server, listener }) => {
-            // SLIP-88: Listener conflict is a configuration error, not a transient
-            // failure. Exit with code 78 (EX_CONFIG, sysexits.h) so systemd's
-            // Restart=on-failure does NOT restart (the unit sets
-            // RestartPreventExitStatus=78). The user must fix their Caddyfile and
-            // restart slipd manually. Using a distinct non-zero code (rather than
-            // exit(0)) keeps the exit status semantically honest: a config error
-            // is a failure, not a success.
-            tracing::error!(
-                server = %server,
-                listener = %listener,
-                "Caddyfile site block conflicts with slip's server. \
-                 Remove site blocks from the Caddyfile — use [deploy] for the webhook \
-                 and 'slip services expose' / static routes for other hosts."
-            );
-            std::process::exit(78);
+    if slip_core::reconcile::needs_https_server(
+        slip_config.deploy.as_ref(),
+        slip_config.preview.as_ref(),
+        &apps,
+    ) {
+        match caddy.bootstrap().await {
+            Ok(()) => {}
+            Err(slip_core::CaddyError::ListenerConflict { server, listener }) => {
+                // SLIP-88: Listener conflict is a configuration error, not a transient
+                // failure. Exit with code 78 (EX_CONFIG, sysexits.h) so systemd's
+                // Restart=on-failure does NOT restart (the unit sets
+                // RestartPreventExitStatus=78). The user must fix their Caddyfile and
+                // restart slipd manually. Using a distinct non-zero code (rather than
+                // exit(0)) keeps the exit status semantically honest: a config error
+                // is a failure, not a success.
+                tracing::error!(
+                    server = %server,
+                    listener = %listener,
+                    "Caddyfile site block conflicts with slip's server. \
+                     Remove site blocks from the Caddyfile — use [deploy] for the webhook \
+                     and 'slip services expose' / static routes for other hosts."
+                );
+                std::process::exit(78);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to bootstrap Caddy");
+                return Err(anyhow::anyhow!("Caddy bootstrap error: {e}"));
+            }
         }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to bootstrap Caddy");
-            return Err(anyhow::anyhow!("Caddy bootstrap error: {e}"));
-        }
+    } else {
+        caddy.ping().await.map_err(|e| {
+            tracing::error!(error = %e, "Caddy admin API is not responding");
+            anyhow::anyhow!("Caddy admin API ping error: {e}")
+        })?;
+        tracing::info!(
+            "skipping :443 Caddy bootstrap (no hostname/deploy/preview routes configured)"
+        );
     }
 
     // ── Configure TLS for preview wildcard certificates ────────────────────────

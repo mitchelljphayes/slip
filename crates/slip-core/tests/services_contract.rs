@@ -2342,6 +2342,7 @@ fn build_podman_hook_deploy_state(
         },
         routing: slip_core::RoutingConfig {
             domain: Some(format!("{app_name}.example.test")),
+            listen: None,
             port: Some(8080),
             routes: vec![],
             tls: None,

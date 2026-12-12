@@ -672,40 +672,52 @@ pub struct AppInfo {
 
 /// A single route entry in the server-side routing config.
 ///
-/// The server provides the `hostname` (domain). The `port` is optional
-/// because the repo config may provide it instead.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Each route specifies either a `hostname` (served over `:443` on the `slip`
+/// Caddy server) or a fixed loopback `listen` address (served as plaintext HTTP
+/// on a dedicated `slip-listen-*` Caddy server). They are mutually exclusive.
+/// The `port` is optional because the repo config may provide it instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RouteEntry {
     /// Hostname/domain for this route (e.g. "api.example.com").
-    pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Fixed loopback HTTP-only Caddy listener address (e.g. "127.0.0.1:14889").
+    /// Mutually exclusive with `hostname` and `tls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
     /// Port to route to. If `None`, the port comes from the repo config.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     /// Explicit TLS strategy override for this route's hostname.
     ///
     /// When `None`, the route inherits the auto-internal classification
     /// (non-public TLD/IP literal → `internal`; public host → Caddy's
     /// default automatic HTTPS, untouched). When `Some`, the explicit
-    /// strategy wins over classification.
-    #[serde(default)]
+    /// strategy wins over classification. Cannot be set on a `listen` route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsStrategy>,
 }
 
 /// HTTP routing configuration.
 ///
 /// For HTTP apps (kind = "container" or "pod"), either `domain`/`port` (single
-/// route, backward compat) or `routes` (multi-route) must be configured.
+/// `:443` route), `listen`/`port` (single loopback HTTP listener), or `routes`
+/// (multi-route) must be configured.
 /// For worker apps (kind = "worker"), all fields are absent.
 ///
-/// When `routes` is non-empty, it takes precedence over `domain`/`port`.
+/// When `routes` is non-empty, it takes precedence over flat `domain`/`listen`/`port`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RoutingConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    #[serde(default)]
+    /// Fixed loopback HTTP-only Caddy listener address (e.g. "127.0.0.1:14889").
+    /// Mutually exclusive with `domain` and `tls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// Multiple routes for this app. Each entry has a hostname and optional port.
-    /// When non-empty, takes precedence over `domain`/`port`.
+    /// Multiple routes for this app. Each entry has a hostname or listen address
+    /// and optional port. When non-empty, takes precedence over flat fields.
     #[serde(default)]
     pub routes: Vec<RouteEntry>,
     /// Explicit TLS strategy override applied to all routes in this config.
@@ -713,7 +725,8 @@ pub struct RoutingConfig {
     /// When `Some`, this strategy is applied to every route's hostname unless
     /// an individual `RouteEntry.tls` overrides it. When `None`, each route
     /// falls through to auto-internal classification (absent TLS logic).
-    #[serde(default)]
+    /// Cannot be set when loopback `listen` routes are configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsStrategy>,
 }
 
@@ -721,15 +734,18 @@ impl RoutingConfig {
     /// Returns the effective routes for this config.
     ///
     /// If `routes` is non-empty, returns it directly.
-    /// Otherwise, if `domain` is set, returns a single `RouteEntry` from `domain`/`port`.
+    /// Otherwise, if `domain` or `listen` is set, returns a single `RouteEntry`.
     /// Otherwise returns an empty vec (worker app).
     pub fn effective_routes(&self) -> Vec<RouteEntry> {
         if !self.routes.is_empty() {
             return self.routes.clone();
         }
-        if let Some(ref domain) = self.domain {
+        let domain = self.domain.as_ref().filter(|d| !d.is_empty()).cloned();
+        let listen = self.listen.as_ref().filter(|l| !l.is_empty()).cloned();
+        if domain.is_some() || listen.is_some() {
             vec![RouteEntry {
-                hostname: domain.clone(),
+                hostname: domain,
+                listen,
                 port: self.port,
                 tls: self.tls,
             }]
@@ -737,6 +753,147 @@ impl RoutingConfig {
             vec![]
         }
     }
+}
+
+/// Parse and validate a loopback HTTP listener address (`routing.listen`).
+///
+/// Only loopback IP literals (`127.0.0.0/8` or `::1`) with a non-zero port are
+/// permitted. Public IPs, wildcard binds (`0.0.0.0:*`, `:*`), hostnames, and
+/// port 0 are rejected so plaintext HTTP is never exposed on public interfaces.
+pub fn parse_loopback_listen_addr(listen: &str) -> Result<SocketAddr, ConfigError> {
+    let addr: SocketAddr = listen.parse().map_err(|_| {
+        ConfigError::Internal(format!(
+            "invalid routing.listen '{listen}' — must be a loopback IP:port \
+             (e.g. \"127.0.0.1:14889\" or \"[::1]:14889\")"
+        ))
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(ConfigError::Internal(format!(
+            "routing.listen '{listen}' is not a loopback address — \
+             only loopback listeners (127.0.0.0/8 or ::1) are allowed \
+             to avoid exposing plaintext HTTP on public interfaces; \
+             use e.g. \"127.0.0.1:{}\"",
+            addr.port()
+        )));
+    }
+    if addr.port() == 0 {
+        return Err(ConfigError::Internal(format!(
+            "routing.listen '{listen}' must specify a non-zero port \
+             (e.g. \"127.0.0.1:14889\")"
+        )));
+    }
+    Ok(addr)
+}
+
+/// Validate routing configuration for a single app (fail-closed).
+///
+/// Enforces:
+/// - `domain`/`hostname` and `listen` are mutually exclusive.
+/// - `listen` must be a valid loopback `SocketAddr` with a non-zero port.
+/// - `tls` cannot be set on a `listen` route (loopback listeners are HTTP-only).
+/// - Each `[[routing.routes]]` entry must specify either `hostname` or `listen`.
+/// - No duplicate `listen` addresses within the same app.
+pub fn validate_app_routing(app_name: &str, routing: &RoutingConfig) -> Result<(), ConfigError> {
+    let flat_domain = routing.domain.as_deref().filter(|d| !d.is_empty());
+    let flat_listen = routing.listen.as_deref();
+
+    if let Some(listen) = flat_listen {
+        parse_loopback_listen_addr(listen)?;
+        if flat_domain.is_some() {
+            return Err(ConfigError::Internal(format!(
+                "app '{app_name}': routing.domain and routing.listen are mutually exclusive — \
+                 set either domain or listen (or use [[routing.routes]])"
+            )));
+        }
+        if routing.tls.is_some() {
+            return Err(ConfigError::Internal(format!(
+                "app '{app_name}': routing.tls cannot be set on a loopback listen route ('{listen}') — \
+                 loopback listeners serve plaintext HTTP with automatic_https disabled; \
+                 remove tls or use routing.domain instead"
+            )));
+        }
+    }
+
+    if !routing.routes.is_empty() {
+        let mut seen_listens = std::collections::HashSet::new();
+        for (i, route) in routing.routes.iter().enumerate() {
+            if route.hostname.as_deref() == Some("") {
+                return Err(ConfigError::Internal(format!(
+                    "app '{app_name}': routing.routes[{i}].hostname cannot be empty — \
+                     set a non-empty hostname or use listen instead"
+                )));
+            }
+            let has_host = route.hostname.as_deref().is_some_and(|h| !h.is_empty());
+            let has_listen = route.listen.is_some();
+
+            if has_host && has_listen {
+                return Err(ConfigError::Internal(format!(
+                    "app '{app_name}': routing.routes[{i}] sets both hostname and listen — \
+                     they are mutually exclusive"
+                )));
+            }
+            if !has_host && !has_listen {
+                return Err(ConfigError::Internal(format!(
+                    "app '{app_name}': routing.routes[{i}] must set either hostname or listen"
+                )));
+            }
+            if let Some(ref listen) = route.listen {
+                let addr = parse_loopback_listen_addr(listen)?;
+                if route.tls.is_some() || routing.tls.is_some() {
+                    return Err(ConfigError::Internal(format!(
+                        "app '{app_name}': tls cannot be set on loopback listen route \
+                         routing.routes[{i}] ('{listen}') — loopback listeners serve plaintext HTTP; \
+                         remove tls (or set tls only on individual hostname routes)"
+                    )));
+                }
+                if !seen_listens.insert(addr) {
+                    return Err(ConfigError::Internal(format!(
+                        "app '{app_name}': duplicate routing.listen address '{addr}' — \
+                         each loopback route must use a distinct loopback address:port"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Verify that none of `routing`'s loopback `listen` addresses conflict with
+/// any other app in `other_apps`.
+pub fn validate_unique_listen_addrs<'a>(
+    app_name: &str,
+    routing: &RoutingConfig,
+    other_apps: impl IntoIterator<Item = (&'a str, &'a AppConfig)>,
+) -> Result<(), ConfigError> {
+    let mut candidate_addrs = Vec::new();
+    for route in routing.effective_routes() {
+        if let Some(ref listen) = route.listen {
+            candidate_addrs.push(parse_loopback_listen_addr(listen)?);
+        }
+    }
+    if candidate_addrs.is_empty() {
+        return Ok(());
+    }
+
+    for (other_name, other_cfg) in other_apps {
+        if other_name == app_name {
+            continue;
+        }
+        for other_route in other_cfg.routing.effective_routes() {
+            if let Some(ref other_listen) = other_route.listen
+                && let Ok(other_addr) = parse_loopback_listen_addr(other_listen)
+                && candidate_addrs.contains(&other_addr)
+            {
+                return Err(ConfigError::Internal(format!(
+                    "duplicate routing.listen address '{other_addr}': \
+                     already claimed by app '{other_name}' (conflicts with app '{app_name}') — \
+                     assign a distinct loopback port"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Container health-check configuration.
@@ -1395,6 +1552,9 @@ pub fn load_config_with_mode(
                 validate_pre_swap_hook(hook)?;
             }
 
+            // Validate routing (loopback listen addresses, mutual exclusion, TLS conflicts).
+            validate_app_routing(&app_cfg.app.name, &app_cfg.routing)?;
+
             // Validate TLS strategies on routing and route entries.
             if let Some(routing_tls) = &app_cfg.routing.tls {
                 validate_tls_strategy(routing_tls, None, &validation_ctx)?;
@@ -1402,12 +1562,13 @@ pub fn load_config_with_mode(
                 // route hostname is .ts.net (not just routes with explicit tls).
                 if *routing_tls == TlsStrategy::Tailscale {
                     for route in app_cfg.routing.effective_routes() {
-                        if !is_ts_net_host(&route.hostname) {
+                        if let Some(ref host) = route.hostname
+                            && !is_ts_net_host(host)
+                        {
                             return Err(ConfigError::Internal(format!(
                                 "tailscale strategy requires a *.ts.net host — \
                                  route '{host}' is not a Tailscale certificate domain; \
-                                 use 'internal' or 'acme' instead",
-                                host = route.hostname
+                                 use 'internal' or 'acme' instead"
                             )));
                         }
                     }
@@ -1415,9 +1576,16 @@ pub fn load_config_with_mode(
             }
             for route in &app_cfg.routing.routes {
                 if let Some(route_tls) = &route.tls {
-                    validate_tls_strategy(route_tls, Some(&route.hostname), &validation_ctx)?;
+                    validate_tls_strategy(route_tls, route.hostname.as_deref(), &validation_ctx)?;
                 }
             }
+
+            // Reject duplicate loopback listen addresses across apps.
+            validate_unique_listen_addrs(
+                &app_cfg.app.name,
+                &app_cfg.routing,
+                apps.iter().map(|(k, v)| (k.as_str(), v)),
+            )?;
 
             // Validate needs bindings (alias format, env conflicts, collisions).
             crate::needs::validate_needs(&app_cfg.needs, &app_cfg.env).map_err(|e| {
@@ -2452,9 +2620,15 @@ port = 3001
 "#;
         let cfg: AppConfig = toml::from_str(toml).unwrap();
         assert_eq!(cfg.routing.routes.len(), 2);
-        assert_eq!(cfg.routing.routes[0].hostname, "api.example.com");
+        assert_eq!(
+            cfg.routing.routes[0].hostname.as_deref(),
+            Some("api.example.com")
+        );
         assert_eq!(cfg.routing.routes[0].port, Some(3000));
-        assert_eq!(cfg.routing.routes[1].hostname, "admin.example.com");
+        assert_eq!(
+            cfg.routing.routes[1].hostname.as_deref(),
+            Some("admin.example.com")
+        );
         assert_eq!(cfg.routing.routes[1].port, Some(3001));
     }
 
@@ -2481,7 +2655,7 @@ port = 3000
         let cfg: AppConfig = toml::from_str(toml).unwrap();
         let effective = cfg.routing.effective_routes();
         assert_eq!(effective.len(), 1);
-        assert_eq!(effective[0].hostname, "new.example.com");
+        assert_eq!(effective[0].hostname.as_deref(), Some("new.example.com"));
         assert_eq!(effective[0].port, Some(3000));
     }
 
@@ -2503,7 +2677,7 @@ port = 3000
         let cfg: AppConfig = toml::from_str(toml).unwrap();
         let effective = cfg.routing.effective_routes();
         assert_eq!(effective.len(), 1);
-        assert_eq!(effective[0].hostname, "myapp.example.com");
+        assert_eq!(effective[0].hostname.as_deref(), Some("myapp.example.com"));
         assert_eq!(effective[0].port, Some(3000));
     }
 
@@ -2541,7 +2715,10 @@ hostname = "api.example.com"
 "#;
         let cfg: AppConfig = toml::from_str(toml).unwrap();
         assert_eq!(cfg.routing.routes.len(), 1);
-        assert_eq!(cfg.routing.routes[0].hostname, "api.example.com");
+        assert_eq!(
+            cfg.routing.routes[0].hostname.as_deref(),
+            Some("api.example.com")
+        );
         assert!(cfg.routing.routes[0].port.is_none());
     }
 
@@ -3591,5 +3768,249 @@ command = ["echo", "ok"]
                 "expected invalid hook: {hook:?}"
             );
         }
+    }
+
+    // ── Loopback listen routing tests ────────────────────────────────────────
+
+    #[test]
+    fn parse_loopback_listen_addr_accepts_ipv4_and_ipv6_loopback() {
+        let v4 = parse_loopback_listen_addr("127.0.0.1:14889").unwrap();
+        assert_eq!(v4.to_string(), "127.0.0.1:14889");
+
+        let v4_alt = parse_loopback_listen_addr("127.0.0.2:8080").unwrap();
+        assert_eq!(v4_alt.to_string(), "127.0.0.2:8080");
+
+        let v6 = parse_loopback_listen_addr("[::1]:14889").unwrap();
+        assert_eq!(v6.to_string(), "[::1]:14889");
+    }
+
+    #[test]
+    fn parse_loopback_listen_addr_rejects_non_loopback_and_invalid() {
+        for bad in [
+            "0.0.0.0:14889",
+            "[::]:14889",
+            ":14889",
+            "203.0.113.10:14889",
+            "192.168.1.10:14889",
+            "localhost:14889",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "",
+            "not-an-addr",
+        ] {
+            assert!(
+                parse_loopback_listen_addr(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_listen_round_trip_single_and_multi_route() {
+        let single_toml = r#"
+[app]
+name = "tunneled"
+image = "ghcr.io/org/tunneled"
+
+[routing]
+listen = "127.0.0.1:14889"
+port = 3000
+
+[health]
+
+[deploy]
+"#;
+        let cfg: AppConfig = toml::from_str(single_toml).unwrap();
+        assert_eq!(cfg.routing.listen.as_deref(), Some("127.0.0.1:14889"));
+        assert!(cfg.routing.domain.is_none());
+        let effective = cfg.routing.effective_routes();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].listen.as_deref(), Some("127.0.0.1:14889"));
+        assert!(effective[0].hostname.is_none());
+        assert_eq!(effective[0].port, Some(3000));
+
+        // Round-trip through TOML serialization.
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let reparsed: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.routing.listen.as_deref(), Some("127.0.0.1:14889"));
+        assert_eq!(reparsed.routing.port, Some(3000));
+
+        let multi_toml = r#"
+[app]
+name = "multi"
+image = "ghcr.io/org/multi"
+
+[[routing.routes]]
+listen = "127.0.0.1:14889"
+port = 3000
+
+[[routing.routes]]
+listen = "[::1]:14890"
+port = 3001
+
+[health]
+
+[deploy]
+"#;
+        let multi: AppConfig = toml::from_str(multi_toml).unwrap();
+        validate_app_routing("multi", &multi.routing).unwrap();
+        let serialized_multi = toml::to_string_pretty(&multi).unwrap();
+        let reparsed_multi: AppConfig = toml::from_str(&serialized_multi).unwrap();
+        assert_eq!(reparsed_multi.routing.routes.len(), 2);
+        assert_eq!(
+            reparsed_multi.routing.routes[0].listen.as_deref(),
+            Some("127.0.0.1:14889")
+        );
+        assert_eq!(
+            reparsed_multi.routing.routes[1].listen.as_deref(),
+            Some("[::1]:14890")
+        );
+    }
+
+    #[test]
+    fn validate_app_routing_rejects_conflicts_and_tls_on_listen() {
+        // domain + listen mutually exclusive
+        let both = RoutingConfig {
+            domain: Some("app.example.com".to_string()),
+            listen: Some("127.0.0.1:14889".to_string()),
+            port: Some(3000),
+            ..Default::default()
+        };
+        assert!(
+            validate_app_routing("app", &both)
+                .unwrap_err()
+                .to_string()
+                .contains("mutually exclusive")
+        );
+
+        // tls on flat listen rejected
+        let tls_flat = RoutingConfig {
+            listen: Some("127.0.0.1:14889".to_string()),
+            port: Some(3000),
+            tls: Some(TlsStrategy::Internal),
+            ..Default::default()
+        };
+        assert!(
+            validate_app_routing("app", &tls_flat)
+                .unwrap_err()
+                .to_string()
+                .contains("tls")
+        );
+
+        // hostname + listen on same RouteEntry rejected
+        let route_both = RoutingConfig {
+            routes: vec![RouteEntry {
+                hostname: Some("a.example.com".to_string()),
+                listen: Some("127.0.0.1:14889".to_string()),
+                port: Some(3000),
+                tls: None,
+            }],
+            ..Default::default()
+        };
+        assert!(validate_app_routing("app", &route_both).is_err());
+
+        // neither hostname nor listen on RouteEntry rejected
+        let route_neither = RoutingConfig {
+            routes: vec![RouteEntry {
+                hostname: None,
+                listen: None,
+                port: Some(3000),
+                tls: None,
+            }],
+            ..Default::default()
+        };
+        assert!(validate_app_routing("app", &route_neither).is_err());
+
+        // tls on listen RouteEntry rejected
+        let route_tls = RoutingConfig {
+            routes: vec![RouteEntry {
+                hostname: None,
+                listen: Some("127.0.0.1:14889".to_string()),
+                port: Some(3000),
+                tls: Some(TlsStrategy::Internal),
+            }],
+            ..Default::default()
+        };
+        assert!(validate_app_routing("app", &route_tls).is_err());
+
+        // duplicate listen within same app (including canonical IPv6) rejected
+        let dup_same = RoutingConfig {
+            routes: vec![
+                RouteEntry {
+                    hostname: None,
+                    listen: Some("[::1]:14889".to_string()),
+                    port: Some(3000),
+                    tls: None,
+                },
+                RouteEntry {
+                    hostname: None,
+                    listen: Some("[0:0:0:0:0:0:0:1]:14889".to_string()),
+                    port: Some(3001),
+                    tls: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(
+            validate_app_routing("app", &dup_same)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+    }
+
+    #[test]
+    fn load_config_rejects_duplicate_listen_across_apps() {
+        let dir = setup_config_dir();
+        write_file(
+            dir.path(),
+            "slip.toml",
+            r#"
+[server]
+[caddy]
+[auth]
+secret = "s"
+[storage]
+"#,
+        );
+        std::fs::create_dir_all(dir.path().join("apps")).unwrap();
+        write_file(
+            dir.path(),
+            "apps/alpha.toml",
+            r#"
+[app]
+name = "alpha"
+image = "nginx:latest"
+
+[routing]
+listen = "127.0.0.1:14889"
+port = 80
+
+[health]
+[deploy]
+"#,
+        );
+        write_file(
+            dir.path(),
+            "apps/beta.toml",
+            r#"
+[app]
+name = "beta"
+image = "nginx:latest"
+
+[routing]
+listen = "127.0.0.1:14889"
+port = 80
+
+[health]
+[deploy]
+"#,
+        );
+
+        let err = load_config(dir.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate routing.listen"),
+            "expected duplicate listen error across apps, got: {err}"
+        );
     }
 }

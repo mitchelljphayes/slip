@@ -107,10 +107,16 @@ pub struct RepoHealthConfig {
 
 /// A single route entry in the repo-side routing config.
 ///
-/// The repo declares which `port` and/or `container` to route to.
-/// The server provides the `hostname` (domain).
+/// The repo declares which `port` and/or `container` to route to, and may
+/// optionally specify `hostname` or a loopback `listen` address for `slip apply`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RepoRouteEntry {
+    /// Optional hostname/domain for this route (used by `slip apply`).
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// Optional fixed loopback HTTP-only Caddy listener address (e.g. "127.0.0.1:14889").
+    #[serde(default)]
+    pub listen: Option<String>,
     /// Port to route to.
     #[serde(default)]
     pub port: Option<u16>,
@@ -125,6 +131,8 @@ pub struct RepoRouteEntry {
 impl Default for RepoRouteEntry {
     fn default() -> Self {
         Self {
+            hostname: None,
+            listen: None,
             port: None,
             container: None,
             kind: default_route_kind(),
@@ -145,13 +153,18 @@ pub struct RepoRoutingConfig {
     /// Container kind for single-route shorthand: "http" (default) or "worker".
     #[serde(default = "default_route_kind")]
     pub kind: String,
-    /// Multiple routes for this app. Each entry has a port and optional container.
+    /// Multiple routes for this app. Each entry has a port and optional container,
+    /// hostname, or loopback listen address.
     /// When non-empty, takes precedence over `port`/`container`.
     #[serde(default)]
     pub routes: Vec<RepoRouteEntry>,
     /// Domain/hostname for the app (e.g. "myapp.example.com").
     /// Written by `slip init` template; used by `slip apply` for create-on-first-apply.
     pub domain: Option<String>,
+    /// Fixed loopback HTTP-only Caddy listener address (e.g. "127.0.0.1:14889").
+    /// Mutually exclusive with `domain`; used by `slip apply` for create/update.
+    #[serde(default)]
+    pub listen: Option<String>,
 }
 
 impl Default for RepoRoutingConfig {
@@ -162,6 +175,7 @@ impl Default for RepoRoutingConfig {
             kind: default_route_kind(),
             routes: Vec::new(),
             domain: None,
+            listen: None,
         }
     }
 }
@@ -178,6 +192,8 @@ impl RepoRoutingConfig {
         }
         if self.port.is_some() {
             vec![RepoRouteEntry {
+                hostname: self.domain.clone(),
+                listen: self.listen.clone(),
                 port: self.port,
                 container: self.container.clone(),
                 kind: self.kind.clone(),

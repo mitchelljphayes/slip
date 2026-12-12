@@ -402,6 +402,8 @@ struct AppResponse {
     name: String,
     image: String,
     domain: String,
+    #[serde(default)]
+    listen: Option<String>,
     port: u16,
 }
 
@@ -589,10 +591,18 @@ async fn apps_list(server: &str, token: &str) -> Result<(), anyhow::Error> {
         } else {
             app.image.clone()
         };
-        let domain = if app.domain.len() > 28 {
-            format!("{}...", &app.domain[..25])
+        let route_display = if app.domain.is_empty() {
+            app.listen
+                .as_deref()
+                .map(|l| format!("http://{l}"))
+                .unwrap_or_default()
         } else {
             app.domain.clone()
+        };
+        let domain = if route_display.len() > 28 {
+            format!("{}...", &route_display[..25])
+        } else {
+            route_display
         };
         println!(
             "{:<20} {:<40} {:<30} {:<6}",
@@ -1946,7 +1956,10 @@ struct HealthStatusJson {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RouteStatusJson {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listen: Option<String>,
     port: u16,
 }
 
@@ -2749,7 +2762,11 @@ fn print_detailed_status(app_name: &str, detail: &DetailedAppStatus) {
         println!();
         println!("  routes:");
         for r in &detail.routes {
-            println!("    {} → :{}", r.hostname, r.port);
+            if let Some(ref listen) = r.listen {
+                println!("    http://{listen} → :{}", r.port);
+            } else {
+                println!("    {} → :{}", r.hostname, r.port);
+            }
         }
     }
 

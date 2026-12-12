@@ -120,6 +120,7 @@ fn build_deploy_state(
         },
         routing: RoutingConfig {
             domain: Some(format!("{app_name}.example.test")),
+            listen: None,
             port: Some(8080),
             routes: vec![],
             tls: None,

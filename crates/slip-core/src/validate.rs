@@ -81,6 +81,10 @@ pub enum ValidationError {
     /// A `[deploy.hooks.*]` configuration is invalid.
     #[error("deploy hook error: {message}")]
     HookValidationError { message: String },
+
+    /// Invalid routing configuration (e.g. non-loopback `listen` or conflicting `domain` + `listen`).
+    #[error("routing error: {message}")]
+    InvalidRouting { message: String },
 }
 
 // ─── Validation Result ────────────────────────────────────────────────────────
@@ -167,6 +171,9 @@ pub fn validate_repo_config(config: &RepoConfig, base_dir: &Path) -> ValidationR
             }
             if config.routing.port.is_some() {
                 result.add_warning("routing.port is ignored for worker kind".to_string());
+            }
+            if config.routing.listen.is_some() {
+                result.add_warning("routing.listen is ignored for worker kind".to_string());
             }
         }
         _ => {
@@ -286,12 +293,31 @@ fn validate_app_name(name: &str, result: &mut ValidationResult) {
 /// Validate repo-side routing configuration.
 ///
 /// Checks:
+/// - `domain` and `listen` are mutually exclusive.
+/// - `listen` addresses parse as loopback `SocketAddr` with non-zero port.
+/// - No duplicate `listen` addresses within `routing.routes`.
 /// - If `routes` is non-empty, each entry should have `port` or `container` (at least one).
 /// - If both `routes` and flat `port`/`container` are set, warn about ambiguity.
 fn validate_routing_config(
     routing: &crate::repo_config::RepoRoutingConfig,
     result: &mut ValidationResult,
 ) {
+    let flat_domain = routing.domain.as_deref().filter(|d| !d.is_empty());
+    if let Some(ref listen) = routing.listen {
+        if let Err(e) = crate::config::parse_loopback_listen_addr(listen) {
+            result.add_error(ValidationError::InvalidRouting {
+                message: e.to_string(),
+            });
+        }
+        if flat_domain.is_some() {
+            result.add_error(ValidationError::InvalidRouting {
+                message: "routing.domain and routing.listen are mutually exclusive — \
+                          set either domain or listen (or use [[routing.routes]])"
+                    .to_string(),
+            });
+        }
+    }
+
     if !routing.routes.is_empty() {
         // Multi-route mode
         if routing.port.is_some() || routing.container.is_some() {
@@ -301,6 +327,7 @@ fn validate_routing_config(
                     .to_string(),
             );
         }
+        let mut seen_listens = std::collections::HashSet::new();
         for (i, route) in routing.routes.iter().enumerate() {
             if route.port.is_none() && route.container.is_none() {
                 result.add_warning(format!(
@@ -308,6 +335,34 @@ fn validate_routing_config(
                          route may not be functional",
                     i
                 ));
+            }
+            let has_host = route.hostname.as_deref().is_some_and(|h| !h.is_empty());
+            if let Some(ref listen) = route.listen {
+                if has_host {
+                    result.add_error(ValidationError::InvalidRouting {
+                        message: format!(
+                            "routing.routes[{i}] sets both hostname and listen — \
+                             they are mutually exclusive"
+                        ),
+                    });
+                }
+                match crate::config::parse_loopback_listen_addr(listen) {
+                    Ok(addr) => {
+                        if !seen_listens.insert(addr) {
+                            result.add_error(ValidationError::InvalidRouting {
+                                message: format!(
+                                    "duplicate routing.listen address '{addr}' in routing.routes[{i}] — \
+                                     each loopback route must use a distinct loopback address:port"
+                                ),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        result.add_error(ValidationError::InvalidRouting {
+                            message: e.to_string(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -1695,6 +1750,68 @@ env_from_secrets = { "1INVALID" = "MIGRATION_DATABASE_URL" }
                 .errors
                 .iter()
                 .any(|e| matches!(e, ValidationError::HookValidationError { .. }))
+        );
+    }
+
+    #[test]
+    fn validate_routing_listen_valid_and_invalid() {
+        let temp = TempDir::new().unwrap();
+
+        let valid = r#"
+[app]
+name = "myapp"
+
+[routing]
+listen = "127.0.0.1:14889"
+port = 3000
+"#;
+        let (_, res) = parse_and_validate(valid, temp.path(), false);
+        assert!(res.is_valid(), "errors: {:?}", res.errors);
+
+        let non_loopback = r#"
+[app]
+name = "myapp"
+
+[routing]
+listen = "0.0.0.0:14889"
+port = 3000
+"#;
+        let (_, res) = parse_and_validate(non_loopback, temp.path(), false);
+        assert!(!res.is_valid(), "0.0.0.0 must be rejected");
+        assert!(
+            res.errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::InvalidRouting { .. }))
+        );
+
+        let both = r#"
+[app]
+name = "myapp"
+
+[routing]
+domain = "app.example.com"
+listen = "127.0.0.1:14889"
+port = 3000
+"#;
+        let (_, res) = parse_and_validate(both, temp.path(), false);
+        assert!(!res.is_valid(), "domain + listen must be rejected");
+
+        let dup_routes = r#"
+[app]
+name = "myapp"
+
+[[routing.routes]]
+listen = "127.0.0.1:14889"
+port = 3000
+
+[[routing.routes]]
+listen = "127.0.0.1:14889"
+port = 3001
+"#;
+        let (_, res) = parse_and_validate(dup_routes, temp.path(), false);
+        assert!(
+            !res.is_valid(),
+            "duplicate listen in routes must be rejected"
         );
     }
 }
