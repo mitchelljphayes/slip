@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Test the same conditional Caddy configuration writes in the Podman
+  deployment contract that Slip uses in production.
 - Reject workers that restart during startup before replacing the previous worker.
 - Preserve memory and CPU limits when `slip apply` updates older servers.
 - Use the previous image’s configuration during recreate fallback.

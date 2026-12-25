@@ -2647,7 +2647,7 @@ enabled = {enabled}
             registries: Vec::new(),
             secrets_store: None,
         };
-        let ctx = test_preview_ctx(); // preview_id = "pr-42"
+        let ctx = test_preview_ctx();
 
         let result = execute_preview_deploy_inner(shared, &docker, &caddy, &health, ctx).await;
 

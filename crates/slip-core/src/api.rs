@@ -7595,7 +7595,7 @@ path = {storage_path:?}
             tag: "v2.0.0".to_string(),
             status: DeployStatus::HealthChecking,
             started_at: Utc::now(),
-            finished_at: None, // no finish → still running
+            finished_at: None,
             error: None,
             triggered_by: TriggerSource::Webhook,
             new_container_id: Some("newcid456".to_string()),
@@ -7669,7 +7669,7 @@ path = {storage_path:?}
                     status: AppStatus::Running,
                     current_tag: Some("v1.0.0".to_string()),
                     current_container_id: Some("abc123".to_string()),
-                    current_port: Some(1), // port 1: nothing listens, so the probe gets a refusal
+                    current_port: Some(1),
                     deployed_at: Some(Utc::now()),
                     kind: Some("container".to_string()),
                     ..Default::default()
@@ -7790,7 +7790,7 @@ path = {storage_path:?}
             let cfg = apps.get_mut(APP_NAME).expect("test app exists");
             cfg.health = HealthConfig {
                 path: Some("/healthz".to_string()),
-                expect_status: None, // default status range 200-399 applied at probe time
+                expect_status: None,
                 ..Default::default()
             };
         }
