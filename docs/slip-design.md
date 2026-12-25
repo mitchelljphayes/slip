@@ -409,7 +409,7 @@ Content-Type: application/json
 }
 ```
 
-Existing Caddy config is untouched — Caddy supports multiple server blocks. The `slip` server handles all slip-managed domains. Any manually-configured domains stay in the Caddyfile-managed server.
+The `slip` server handles all slip-managed domains. Manually configured domains stay in the Caddyfile-managed server. Each server needs a distinct listener.
 
 ### TLS
 

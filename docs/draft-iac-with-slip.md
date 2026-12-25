@@ -9,9 +9,7 @@
 > **Traceability:** every capability cites its Linear ticket. Roadmap project:
 > [slip v1.0: Agent-Ready PaaS](https://linear.app/mitchelljphayes/project/slip-v10-agent-ready-paas-b99757b85655).
 >
-> **Related reading:** `docs/deployment-field-report.md`,
-> `docs/hard-edges-field-report.md` — the dogfooding reports this model is
-> designed around.
+> **Related reading:** [Onboarding field report](hard-edges-field-report.md).
 
 ---
 
@@ -153,7 +151,7 @@ against `--json`, not human output (SLIP-86).
 
 ## 4. Workflows
 
-### Day 0 — adopt an existing box
+### Day 0: adopt an existing box
 
 1. Upgrade slip to a version with SLIP-117's `export`.
 2. `slip server export > infra/boxes/production.slip.toml`
@@ -274,7 +272,7 @@ imperative commands, and app config drifts if you copy it around.
 - Treat the host as source of truth for server config, and document every
   manual change in the notes with a date.
 - Maintain the **workaround-retirement checklist** (in SLIP-116): what you can
-  delete when each ticket ships —
+  delete when each ticket ships:
   manual route restoration → SLIP-87/99/110 · manual GHCR
   package↔repo linking → SLIP-105/111 (see `docs/registry-runbook.md` for the
   `slip registry login` + `[registries.<name>]` workflow that replaces it) ·

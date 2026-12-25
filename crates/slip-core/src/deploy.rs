@@ -416,9 +416,6 @@ pub(crate) async fn execute_deploy_inner(
             record_deploy(&shared, ctx);
             return;
         }
-        ctx.status = DeployStatus::Completed;
-        ctx.finished_at = Some(Utc::now());
-        record_deploy(&shared, ctx);
         remove_workload(
             runtime,
             &ctx.app,
@@ -434,6 +431,11 @@ pub(crate) async fn execute_deploy_inner(
             timeout_dur,
         )
         .await;
+        // Clients use completion to check that only the replacement is running.
+        // Drain outside the rollout deadline, but inside the deploy lifecycle.
+        ctx.status = DeployStatus::Completed;
+        ctx.finished_at = Some(Utc::now());
+        record_deploy(&shared, ctx);
         return;
     }
     let candidate_manifest = ctx.new_manifest_path.as_deref().filter(|_| !same_manifest);
@@ -487,7 +489,10 @@ async fn remove_workload(
         }
         Ok::<_, crate::error::RuntimeError>(())
     };
-    match tokio::time::timeout(timeout, removal).await {
+    // Docker and Podman allow 10s for graceful stop before issuing removal.
+    // A short rollout deadline must not cancel cleanup between these calls.
+    let cleanup_timeout = timeout.max(std::time::Duration::from_secs(30));
+    match tokio::time::timeout(cleanup_timeout, removal).await {
         Ok(Ok(())) => return true,
         Ok(Err(e)) => tracing::warn!(app, error = %e, "workload cleanup failed"),
         Err(_) => tracing::warn!(app, "workload cleanup timed out"),
@@ -1725,6 +1730,7 @@ mod tests {
         container_port: u16,
         /// Tracks how many times `stop_and_remove` was called.
         stop_count: Arc<AtomicU32>,
+        removal_delay: Duration,
         removed: Mutex<Vec<String>>,
         torn_down: Mutex<Vec<PathBuf>>,
         /// Tracks how many times `stop_container` (stop only) was called.
@@ -1778,6 +1784,7 @@ mod tests {
                 container_id: "mock-container-id".to_string(),
                 container_port: 54321,
                 stop_count: Arc::new(AtomicU32::new(0)),
+                removal_delay: Duration::ZERO,
                 removed: Mutex::default(),
                 torn_down: Mutex::default(),
                 stop_only_count: Arc::new(AtomicU32::new(0)),
@@ -1992,9 +1999,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push("stop_and_remove".to_string());
-            self.removed.lock().unwrap().push(container_id.to_owned());
-            self.stop_count.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(()) })
+            Box::pin(async move {
+                if !self.removal_delay.is_zero() {
+                    tokio::time::sleep(self.removal_delay).await;
+                }
+                self.removed.lock().unwrap().push(container_id.to_owned());
+                self.stop_count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
         }
 
         fn stop_container<'a>(
@@ -4458,14 +4470,28 @@ container = "web"
             let mut ctx = test_deploy_ctx();
             let shared = make_shared(&config, &apps, &states, &deploys);
             let db = shared.db.clone();
-            execute_deploy_inner(
-                shared,
-                &runtime,
-                &MockCaddy::success(),
-                &MockHealth::passing(),
-                &mut ctx,
-            )
-            .await;
+            {
+                let caddy = MockCaddy::success();
+                let health = MockHealth::passing();
+                let mut deploy = std::pin::pin!(execute_deploy_inner(
+                    shared, &runtime, &caddy, &health, &mut ctx,
+                ));
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), &mut deploy)
+                        .await
+                        .is_err()
+                );
+                let in_progress = deploys.get("testapp").unwrap().clone();
+                assert_eq!(in_progress.status, DeployStatus::Switching);
+                assert!(in_progress.finished_at.is_none());
+                let stored = db.get_deploy(&in_progress.id).unwrap().unwrap();
+                assert_eq!(stored.status, DeployStatus::Switching);
+                assert!(stored.finished_at.is_none());
+                assert_eq!(states.read().await["testapp"].status, AppStatus::Running);
+                assert!(runtime.removed.lock().unwrap().is_empty());
+                assert!(runtime.torn_down.lock().unwrap().is_empty());
+                deploy.await;
+            }
             assert_eq!(ctx.status, DeployStatus::Completed);
             assert_eq!(
                 db.get_deploy(&ctx.id).unwrap().unwrap().status,
@@ -5384,6 +5410,8 @@ spec:
 
         let mut mock = MockDocker::new();
         mock.hung_oneshot = true;
+        // Match the real backends' stop grace period plus the remove request.
+        mock.removal_delay = Duration::from_secs(11);
         let stop_count = mock.stop_count();
         let state = Arc::new(AppState {
             config,
@@ -5393,7 +5421,7 @@ spec:
             runtime: Arc::new(mock),
             caddy: crate::caddy::CaddyClient::new("http://127.0.0.1:1".to_string()),
             health: crate::health::HealthChecker::new(),
-            app_states: RwLock::new(HashMap::new()),
+            app_states: RwLock::new(HashMap::from([("testapp".to_string(), serving_app(false))])),
             deploys: DashMap::new(),
             db: Db::open_in_memory().unwrap(),
             started_at: Utc::now(),
@@ -5406,6 +5434,12 @@ spec:
 
         execute_deploy(state.clone(), test_deploy_ctx()).await;
 
+        let states = state.app_states.read().await;
+        assert_eq!(states["testapp"].status, AppStatus::Running);
+        assert_eq!(
+            states["testapp"].current_container_id.as_deref(),
+            Some("old-id")
+        );
         let recorded = state.deploys.get("testapp").unwrap();
         assert_eq!(recorded.status, DeployStatus::Failed);
         assert!(
