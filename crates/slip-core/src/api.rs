@@ -47,7 +47,7 @@ pub struct PreviewRequestInfo {
 #[derive(Debug, Deserialize)]
 pub struct DeployRequest {
     pub app: String,
-    /// Image base (e.g., "ghcr.io/org/stat-stream"). Optional, server resolves
+    /// Image base (e.g., "ghcr.io/org/demo-stream"). Optional, server resolves
     /// from app config when omitted.
     #[serde(default)]
     pub image: Option<String>,
@@ -6942,12 +6942,8 @@ path = {storage_path:?}
         );
     }
 
-    // ── Regression: poi health-path drift ────────────────────────────────────
-
     #[tokio::test]
     async fn test_health_path_patch_persists() {
-        // Regression for the poi health-path drift: create with path="/",
-        // PATCH to "/api/healthz", GET asserts new path persisted.
         let tmp = tempfile::tempdir().expect("tempdir");
         let config_dir = tmp.path().to_path_buf();
 
@@ -7001,9 +6997,9 @@ path = {storage_path:?}
 
         // Create app with health.path="/"
         let create_body = serde_json::json!({
-            "name": "poi",
-            "image": "ghcr.io/org/poi:latest",
-            "domain": "poi.example.com",
+            "name": "web",
+            "image": "ghcr.io/org/web:latest",
+            "domain": "web.example.com",
             "port": 8080,
             "health": {"path": "/"}
         });
@@ -7023,7 +7019,7 @@ path = {storage_path:?}
         });
         let request = Request::builder()
             .method("PATCH")
-            .uri("/v1/apps/poi")
+            .uri("/v1/apps/web")
             .header("Authorization", auth_header(GLOBAL_SECRET))
             .header("Content-Type", "application/json")
             .body(Body::from(serde_json::to_vec(&patch_body).unwrap()))
@@ -7035,7 +7031,7 @@ path = {storage_path:?}
         // GET asserts new path persisted
         let request = Request::builder()
             .method("GET")
-            .uri("/v1/apps/poi")
+            .uri("/v1/apps/web")
             .header("Authorization", auth_header(GLOBAL_SECRET))
             .body(Body::empty())
             .unwrap();

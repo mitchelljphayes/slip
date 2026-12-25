@@ -11,7 +11,7 @@ use slip_core::runtime::RuntimeBackend;
 use slip_core::{
     AppState, CaddyClient, Db, DockerClient, HealthChecker, PodmanBackend, build_router,
     load_app_states, load_config, load_config_check, load_preview_states, parse_env_file,
-    reconcile_preview_routes, verify_containers,
+    reconcile_preview_routes,
 };
 use tokio::sync::RwLock;
 
@@ -22,6 +22,11 @@ struct Args {
     /// Path to the slip configuration directory.
     #[arg(long, default_value = "/etc/slip")]
     config: String,
+
+    /// Start previously active, verified Slip containers and workers that stopped.
+    /// Applies once at daemon startup, including manually stopped deployments.
+    #[arg(long)]
+    recover_stopped: bool,
 
     /// Validate configuration and exit (warn-mode: unresolved ${ENV} → warning, exit 0).
     #[arg(long)]
@@ -286,8 +291,16 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Load and reconcile persisted state ───────────────────────────────────
     let state_dir = slip_config.storage.path.join("state");
-    let raw_states = load_app_states(&state_dir).unwrap_or_default();
-    let verified_states = verify_containers(runtime.as_ref(), raw_states).await;
+    let mut verified_states = load_app_states(&state_dir)
+        .map_err(|e| anyhow::anyhow!("failed to load state at {}: {e}", state_dir.display()))?;
+    slip_core::state::verify_startup(
+        runtime.as_ref(),
+        &mut verified_states,
+        &apps,
+        &state_dir,
+        args.recover_stopped,
+    )
+    .await;
 
     // Reconcile app routes on startup using the new collect-and-continue
     // reconcile (per-route retry with backoff, structured app/route_id logging).
@@ -377,7 +390,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Load persisted preview states ────────────────────────────────────────
-    let persisted_previews = load_preview_states(&state_dir);
+    let mut persisted_previews = load_preview_states(&state_dir);
+    {
+        let configs = apps.read().await;
+        slip_core::state::verify_previews(
+            runtime.as_ref(),
+            &mut persisted_previews,
+            &configs,
+            &state_dir,
+        )
+        .await;
+    }
     if !persisted_previews.is_empty() {
         tracing::info!(
             count = persisted_previews.len(),
@@ -511,4 +534,103 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("slipd stopped");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{Method, StatusCode, Uri};
+    use slip_core::AppStatus;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn recover_stopped_requires_explicit_flag_and_rechecks_worker() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let calls = starts.clone();
+        let api = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let calls = calls.clone();
+            async move {
+                let id = "b".repeat(64);
+                if method == Method::POST {
+                    assert!(uri.path().ends_with(&format!("/containers/{id}/start")));
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::NO_CONTENT, String::new());
+                }
+                let running = calls.load(Ordering::SeqCst) != 0;
+                let status = if running { "running" } else { "exited" };
+                (StatusCode::OK, format!(r#"{{
+                    "Id":"{id}", "State":{{"Running":{running},"Status":"{status}"}},
+                    "Config":{{"Labels":{{"slip.managed":"true","slip.app":"queue","slip.tag":"v1"}}}}
+                }}"#))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let runtime = DockerClient::new_with_url(&format!("http://{addr}")).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("slipd-boot-{}-{}", std::process::id(), addr.port()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("apps")).unwrap();
+        fs::write(
+            dir.join("slip.toml"),
+            r#"
+            [server]
+            listen = "127.0.0.1:7890"
+            [caddy]
+            admin_api = "http://localhost:2019"
+            [auth]
+            secret = "test-only"
+            [storage]
+            path = "/unused"
+        "#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("apps/queue.toml"),
+            r#"
+            [app]
+            name = "queue"
+            image = "queue"
+            [routing]
+            [health]
+            [deploy]
+        "#,
+        )
+        .unwrap();
+        let (_, apps) = load_config(&dir).unwrap();
+        fs::write(
+            dir.join("queue.json"),
+            format!(
+                r#"{{
+            "current_container_id":"{}", "current_tag":"v1",
+            "kind":"worker", "deployed_at":"2024-01-01T00:00:00Z"
+        }}"#,
+                "b".repeat(64)
+            ),
+        )
+        .unwrap();
+        for (argv, expected) in [
+            (vec!["slipd"], AppStatus::Failed),
+            (vec!["slipd", "--recover-stopped"], AppStatus::Running),
+        ] {
+            let args = Args::try_parse_from(argv).unwrap();
+            let mut states = load_app_states(&dir).unwrap();
+            slip_core::state::verify_startup(
+                &runtime,
+                &mut states,
+                &apps,
+                &dir,
+                args.recover_stopped,
+            )
+            .await;
+            assert_eq!(states["queue"].status, expected);
+            assert_eq!(
+                starts.load(Ordering::SeqCst),
+                usize::from(expected == AppStatus::Running)
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

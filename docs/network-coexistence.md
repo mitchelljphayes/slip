@@ -29,8 +29,8 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     environment:
-      POSTGRES_DB: statstream
-      POSTGRES_USER: statstream
+      POSTGRES_DB: analytics
+      POSTGRES_USER: analytics
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
 
   redis:

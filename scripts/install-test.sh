@@ -150,6 +150,24 @@ run_case "mismatch" 1 "$SIDECAR_MISMATCH"
 # 3. Malformed (wrong-length, non-hex) digest: must fail before installation.
 run_case "malformed" 1 "$SIDECAR_MALFORMED"
 
+(
+    CONFIG_DIR="$WORK/config"
+    DATA_DIR="$WORK/data"
+    mkdir -p "$DATA_DIR/services" "$DATA_DIR/volumes/app"
+    chown() { printf '%s\n' "$*" >> "$WORK/ownership"; }
+    prepare_directories
+    test -d "$DATA_DIR/state"
+    test -d "$CONFIG_DIR/apps"
+    test "$(stat -c %a "$DATA_DIR/secrets")" = 700
+    if grep -Eq -- '-R|/services|/volumes|/data$' "$WORK/ownership"; then
+        fail "changed ownership of existing data during upgrade"
+    fi
+    rm "$WORK/ownership"
+    prepare_directories
+    test ! -e "$WORK/ownership"
+)
+echo "PASS: repeat installs preserve existing directory ownership"
+
 echo ""
 echo "All installer regression cases passed."
 exit 0

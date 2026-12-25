@@ -1,6 +1,6 @@
 [app]
-name = "statstream"
-image = "ghcr.io/youruser/statstream-api"
+name = "analytics"
+image = "ghcr.io/youruser/analytics-api"
 
 # The repo's slip.toml (baked into the image) declares kind = "pod"
 # and points to the pod manifest (pod.yaml).
@@ -12,7 +12,7 @@ path = "/health"
 strategy = "recreate"
 
 [[routing.routes]]
-hostname = "statstream.yourdomain.com"
+hostname = "analytics.example.com"
 container = "api"
 
 [[routing.routes]]
@@ -20,9 +20,9 @@ hostname = "dagster.yourdomain.com"
 container = "dagster-webserver"
 
 [[volumes]]
-host_path = "/var/lib/slip/volumes/statstream/dagster-home"
+host_path = "/var/lib/slip/volumes/analytics/dagster-home"
 mount_path = "/opt/dagster/dagster_home"
 
 [[volumes]]
-host_path = "/var/lib/slip/volumes/statstream/catalog"
+host_path = "/var/lib/slip/volumes/analytics/catalog"
 mount_path = "/app/catalog"

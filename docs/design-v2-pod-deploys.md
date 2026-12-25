@@ -39,7 +39,7 @@ The repo's `slip.toml` and optional `pod.yaml` are baked into the container imag
 ```toml
 # What this app IS — lives in the repo
 [app]
-name = "stat-stream"
+name = "analytics"
 kind = "pod"                    # "container" (default) or "pod"
 manifest = "pod.yaml"           # path to K8s Pod YAML (relative to repo root)
 
@@ -100,16 +100,16 @@ domain = "blog.example.com"
 secret = "${BLOG_SECRET}"
 
 [[apps]]
-name = "stat-stream"
-domain = "stat-stream.example.com"
-secret = "${STAT_STREAM_SECRET}"
-preview_domain = "*.preview.stat-stream.dev"    # wildcard for previews
+name = "analytics"
+domain = "analytics.example.com"
+secret = "${ANALYTICS_SECRET}"
+preview_domain = "*.analytics.preview.example.com"    # wildcard for previews
 resources = { memory = "1g", cpus = "2" }       # override repo defaults
 
 [[apps.secrets]]
 # Injected as env vars, never leave the server
 POSTGRES_PASSWORD = "${POSTGRES_PASSWORD}"
-API_FOOTBALL_KEY = "${API_FOOTBALL_KEY}"
+EXTERNAL_API_KEY = "${EXTERNAL_API_KEY}"
 NEON_PROJECT_ID = "${NEON_PROJECT_ID}"
 ```
 
@@ -118,7 +118,7 @@ NEON_PROJECT_ID = "${NEON_PROJECT_ID}"
 | Concern | Source | Who controls | Example |
 |---------|--------|-------------|---------|
 | App shape | Repo `slip.toml` + `pod.yaml` | Developer | containers, ports, health checks |
-| Domain + TLS | Server `slip.toml` `[[apps]]` | Operator | `stat-stream.example.com` |
+| Domain + TLS | Server `slip.toml` `[[apps]]` | Operator | `analytics.example.com` |
 | Secrets | Server `slip.toml` `[[apps.secrets]]` | Operator | `POSTGRES_PASSWORD` |
 | Resource limits | Server overrides repo defaults | Operator | memory, CPU caps |
 | Preview config | Repo `slip.toml` `[preview]` | Developer | TTL, max, DB strategy |
@@ -137,7 +137,7 @@ COPY pod.yaml /slip/pod.yaml
 At deploy time, slip extracts config from the image:
 
 ```bash
-podman create --name slip-tmp ghcr.io/me/statstream-api:v1.2.3
+podman create --name slip-tmp ghcr.io/me/analytics-api:v1.2.3
 podman cp slip-tmp:/slip/slip.toml ./rendered/slip.toml
 podman cp slip-tmp:/slip/pod.yaml ./rendered/pod.yaml
 podman rm slip-tmp
@@ -178,15 +178,15 @@ slipd (on server)
 # .github/workflows/deploy.yml — simple single-image deploy
 - run: |
     curl -X POST https://slip.example.com/v1/deploy \
-      -H "X-Slip-Signature: sha256=$(echo -n '{"app":"stat-stream","tag":"${{ github.sha }}"}' | openssl dgst -sha256 -hmac ${{ secrets.SLIP_SECRET }} | cut -d' ' -f2)" \
-      -d '{"app":"stat-stream","tag":"${{ github.sha }}"}'
+      -H "X-Slip-Signature: sha256=$(echo -n '{"app":"analytics","tag":"${{ github.sha }}"}' | openssl dgst -sha256 -hmac ${{ secrets.SLIP_SECRET }} | cut -d' ' -f2)" \
+      -d '{"app":"analytics","tag":"${{ github.sha }}"}'
 ```
 
 ```yaml
 # Multi-image deploy — tag applies to primary image, override specific sidecars
 - run: |
     curl -X POST https://slip.example.com/v1/deploy \
-      -d '{"app":"stat-stream","tag":"v1.2.3","images":{"dagster-daemon":"ghcr.io/me/statstream-dagster:v1.2.3"}}'
+      -d '{"app":"analytics","tag":"v1.2.3","images":{"dagster-daemon":"ghcr.io/me/analytics-dagster:v1.2.3"}}'
 ```
 
 CI doesn't know about domains, secrets, or infrastructure. It just says "deploy this tag." The `images` map is optional — only needed when updating sidecar images alongside the primary.
@@ -245,7 +245,7 @@ A multi-container app defined as a Kubernetes Pod YAML.
 ```toml
 # In repo: slip.toml
 [app]
-name = "stat-stream"
+name = "analytics"
 kind = "pod"
 manifest = "pod.yaml"
 
@@ -263,19 +263,19 @@ container = "api"
 apiVersion: v1
 kind: Pod
 metadata:
-  name: stat-stream
+  name: analytics
   labels:
-    app: stat-stream
+    app: analytics
 spec:
   containers:
     - name: api
-      image: ghcr.io/me/statstream-api:latest
+      image: ghcr.io/me/analytics-api:latest
       ports:
         - containerPort: 8000
           hostPort: 0           # slip assigns ephemeral port
       env:
         - name: DATABASE_URL
-          value: "postgres://statstream:$(POSTGRES_PASSWORD)@localhost:5432/statstream"
+          value: "postgres://analytics:$(POSTGRES_PASSWORD)@localhost:5432/analytics"
         - name: REDIS_URL
           value: "redis://localhost:6379"
 
@@ -285,7 +285,7 @@ spec:
         - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: stat-stream-secrets
+              name: analytics-secrets
               key: postgres-password
       volumeMounts:
         - name: pgdata
@@ -297,7 +297,7 @@ spec:
   volumes:
     - name: pgdata
       hostPath:
-        path: /var/lib/statstream/postgres
+        path: /var/lib/analytics/postgres
         type: DirectoryOrCreate
 ```
 
@@ -330,7 +330,7 @@ Every PR can get its own running instance at a unique URL. Preview deploys are j
 ```
 PR #42 opened  → slip creates preview
                    - container/pod running PR code
-                   - route: pr-42.stat-stream.preview.dev
+                   - route: pr-42.analytics.preview.example.com
                    - comment on PR with URL
 
 PR #42 updated → slip redeploys the preview
@@ -368,9 +368,9 @@ strategy = "shared"             # no migration, use staging DB as-is
 
 ```toml
 [[apps]]
-name = "stat-stream"
-domain = "stat-stream.example.com"
-preview_domain = "*.stat-stream.preview.dev"    # wildcard DNS + TLS
+name = "analytics"
+domain = "analytics.example.com"
+preview_domain = "*.analytics.preview.example.com"    # wildcard DNS + TLS
 preview_max = 3                                 # override: fewer previews
 preview_resources = { memory = "128m", cpus = "0.25" }  # override: smaller
 ```
@@ -383,16 +383,16 @@ Server caps override repo requests. Production resources are reserved separately
 # Create/update a preview (CI calls this on PR open + push)
 POST /v1/deploy
 {
-  "app": "stat-stream",
+  "app": "analytics",
   "tag": "abc123def456",
   "preview": {
-    "id": "pr-42",              # used for subdomain: pr-42.stat-stream.preview.dev
+    "id": "pr-42",              # used for subdomain: pr-42.analytics.preview.example.com
     "sha": "abc123def456"       # tracked in deploy metadata
   }
 }
 
 # Tear down a preview (CI calls this on PR close/merge)
-DELETE /v1/previews/stat-stream/pr-42
+DELETE /v1/previews/analytics/pr-42
 ```
 
 ### Example CI workflow
@@ -411,12 +411,12 @@ jobs:
 
       - name: Build and push
         run: |
-          docker build -t ghcr.io/me/statstream-api:${{ github.sha }} .
-          docker push ghcr.io/me/statstream-api:${{ github.sha }}
+          docker build -t ghcr.io/me/analytics-api:${{ github.sha }} .
+          docker push ghcr.io/me/analytics-api:${{ github.sha }}
 
       - name: Deploy preview
         run: |
-          PAYLOAD='{"app":"stat-stream","tag":"${{ github.sha }}","preview":{"id":"pr-${{ github.event.number }}","sha":"${{ github.sha }}"}}'
+          PAYLOAD='{"app":"analytics","tag":"${{ github.sha }}","preview":{"id":"pr-${{ github.event.number }}","sha":"${{ github.sha }}"}}'
           SIG=$(echo -n "$PAYLOAD" | openssl dgst -sha256 -hmac "${{ secrets.SLIP_SECRET }}" | cut -d' ' -f2)
           RESPONSE=$(curl -s -X POST https://slip.example.com/v1/deploy \
             -H "X-Slip-Signature: sha256=$SIG" \
@@ -431,7 +431,7 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
-              body: `Preview deployed: https://pr-${context.issue.number}.stat-stream.preview.dev`
+              body: `Preview deployed: https://pr-${context.issue.number}.analytics.preview.example.com`
             })
 
 ---
@@ -446,7 +446,7 @@ jobs:
     steps:
       - name: Teardown preview
         run: |
-          curl -X DELETE https://slip.example.com/v1/previews/stat-stream/pr-${{ github.event.number }} \
+          curl -X DELETE https://slip.example.com/v1/previews/analytics/pr-${{ github.event.number }} \
             -H "X-Slip-Signature: sha256=..."
 ```
 
@@ -462,12 +462,12 @@ jobs:
     - Call Neon/Supabase API
     - Get branch DATABASE_URL
 6. Deploy container/pod
-    - Name: stat-stream-preview-pr-42
+    - Name: analytics-preview-pr-42
     - Inject: DATABASE_URL (branched or shared), secrets
 7. Run hooks (migrate, seed) in container
     - If hooks fail → preview fails, teardown, report
 8. Health check
-9. Create Caddy route: pr-42.stat-stream.preview.dev
+9. Create Caddy route: pr-42.analytics.preview.example.com
 10. Comment on PR with preview URL (GitHub API)
 11. Set TTL timer for auto-cleanup
 ```
@@ -521,15 +521,15 @@ slip doesn't know about ORMs or migration frameworks. The `migrate` and `seed` h
 ```yaml
 # Template in pod.yaml:
 metadata:
-  name: stat-stream            # slip appends: stat-stream-{ulid}
+  name: analytics            # slip appends: analytics-{ulid}
 
 # During deploy, slip renders two copies:
-# Active:  stat-stream-01ABCDEF (serving traffic)
-# New:     stat-stream-01GHIJKL (starting up, health checking)
+# Active:  analytics-01ABCDEF (serving traffic)
+# New:     analytics-01GHIJKL (starting up, health checking)
 ```
 
 Flow:
-1. Render manifest with new name suffix (`stat-stream-{ulid}`)
+1. Render manifest with new name suffix (`analytics-{ulid}`)
 2. `podman kube play` new pod
 3. Health check new pod's API container
 4. Caddy switches to new pod's port
@@ -658,33 +658,33 @@ The pod YAML is the portable artifact. slip's TOML is the deploy/routing metadat
 
 ```bash
 # From your laptop, over Tailscale:
-slip apps add stat-stream --domain stat-stream.example.com
-slip apps add stat-stream --preview-domain "*.stat-stream.preview.dev"
+slip apps add analytics --domain analytics.example.com
+slip apps add analytics --preview-domain "*.analytics.preview.example.com"
 slip apps list
-slip apps edit stat-stream --domain new-domain.com
-slip apps rm stat-stream
+slip apps edit analytics --domain new.example.com
+slip apps rm analytics
 
-slip secrets set stat-stream POSTGRES_PASSWORD=hunter2
-slip secrets list stat-stream
-slip secrets rm stat-stream POSTGRES_PASSWORD
+slip secrets set analytics POSTGRES_PASSWORD=hunter2
+slip secrets list analytics
+slip secrets rm analytics POSTGRES_PASSWORD
 ```
 
 ### Deploy operations
 
 ```bash
-slip deploy stat-stream v1.2.3           # manual deploy
+slip deploy analytics v1.2.3           # manual deploy
 slip status                              # all apps
-slip status stat-stream                  # single app
-slip rollback stat-stream                # deploy previous tag
-slip logs stat-stream                    # container/pod logs
+slip status analytics                  # single app
+slip rollback analytics                # deploy previous tag
+slip logs analytics                    # container/pod logs
 ```
 
 ### Preview operations
 
 ```bash
-slip previews list stat-stream           # list active previews
-slip previews teardown stat-stream pr-42 # manual teardown
-slip previews teardown stat-stream --all # teardown all previews
+slip previews list analytics           # list active previews
+slip previews teardown analytics pr-42 # manual teardown
+slip previews teardown analytics --all # teardown all previews
 ```
 
 ### Validation (for CI)
@@ -789,7 +789,7 @@ Priority order: 2a → 2b → 2c → 2d → 2f → 2e
 4. **Pod orchestration**: `podman kube play` — don't reimplement.
 5. **Preview databases**: Pluggable strategies. slip provides hooks, doesn't know about ORMs.
 6. **Persistent volumes**: Host paths only. Volume lifecycle is the operator's job.
-7. **Preview subdomains**: Use PR number for subdomain (`pr-42.app.preview.dev`). Track commit SHA in deploy metadata for knowing which commit is live.
+7. **Preview subdomains**: Use PR number for subdomain (`pr-42.app.preview.example.com`). Track commit SHA in deploy metadata for knowing which commit is live.
 8. **Preview lifecycle**: CI sends lifecycle webhooks (deploy on PR open/push, teardown on PR close). slip doesn't talk to GitHub directly. PR comments with preview URL are CI's job. A GitHub App can be added later as a nice-to-have.
 9. **Multi-image pods**: Tag in webhook applies to the primary image only (the one matching `[app] image`). Sidecars use pinned tags from `pod.yaml`. Optional `images` map in webhook payload for overriding specific sidecar tags when needed.
 10. **Preview resources**: Repo declares preview resource requests in `[preview] resources`. Server can override with caps in `[[apps]] preview_resources`. Max preview count + TTL prevents oversubscription. Production resources are reserved separately.
