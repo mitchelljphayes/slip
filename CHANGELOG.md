@@ -42,10 +42,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Container restarts (#74, Brandon Cook).** Newly created app containers
-  use the `unless-stopped` restart policy. Preview containers use `no`.
+  use the `unless-stopped` restart policy. Preview containers use `no`
+  because Slip manages their expiry.
 
 ### Fixed
 
+- Test the same conditional Caddy configuration writes in the Podman
+  deployment contract that Slip uses in production.
 - Reject workers that restart during startup before replacing the previous worker.
 - Preserve memory and CPU limits when `slip apply` updates older servers.
 - Use the previous image’s configuration during recreate fallback.
@@ -61,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep the replacement running if the deploy deadline passes while draining
   the previous container. Clean up failed candidates, including pods, and
   attempt rollback if a recreate deployment times out.
+- Give cleanup its own timeout of at least 30 seconds. Report deployment
+  completion only after the previous workload's drain period ends.
 - Track the serving deployment separately from the latest failed attempt and
   save the restored container and routes after a successful rollback.
 - Verify the current deployment before restoring its routes. With
@@ -245,7 +250,7 @@ a fresh install of 0.1.0 has nothing to migrate.
   `docs/registry-runbook.md`.
 - **`slipd --check` warn-mode + `--env-file` (SLIP-105)** — `--check` now
   warns (exit 0) on unresolved `${ENV}` instead of hard-failing (exit 1),
-  matching the `resolve_env_vars_warn` doc comment and field report §3.10.
+  matching the `resolve_env_vars_warn` doc comment.
   New `--env-file <path>` parses a systemd `KEY=value` EnvironmentFile and
   pre-populates the process env before resolving config placeholders, so
   `--check --env-file /etc/slip/slip.env` fully resolves and exits 0 clean.

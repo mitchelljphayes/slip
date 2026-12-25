@@ -19,9 +19,8 @@ Aligning with Kubernetes terminology:
 
 For slip's blue-green deploy, the health gate is acting as a **readiness**
 gate: it decides whether to swap traffic to the new replica. The configured
-endpoint should be a readiness endpoint, not a liveness one. This is the core
-lesson from `docs/deployment-field-report.md` §3.7: `/` returned 200 while
-Postgres was down, and a broken deploy swapped.
+endpoint should check readiness. For example, a static home page can return
+200 even when Postgres is unavailable.
 
 ## 2. Why `/` is risky
 
@@ -114,9 +113,9 @@ are **not** followed.
 
 - Default `200-399` accepts a `307` (it's in range). This preserves the prior
   "redirect resolves to success" behavior under the new no-redirect policy.
-- Explicit `expect_status = "200"` rejects a `307` → deploy fails with
-  `health_unexpected_status` (the `docs/deployment-field-report.md` §3.7
-  fix). Use this when `/` is behind an auth middleware that 307s to `/login`.
+- If authentication middleware redirects `/` to `/login`, set
+  `expect_status = "200"` to reject the `307` response. The deploy then
+  fails with `health_unexpected_status`.
 - Better still: put the readiness endpoint at a dedicated, unauthenticated
   `/healthz` that bypasses the auth middleware. Then the default `200-399`
   works and you don't need to narrow `expect_status`.

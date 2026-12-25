@@ -830,7 +830,7 @@ impl CaddyClient {
 }
 ```
 
-> **Important:** The design doc originally used index-based route addressing (`routes/0/handle/0/...`). This spec uses Caddy's `@id` feature instead, which lets us address routes by name (`/id/slip-sample-api`). This is critical — with multiple apps, index-based addressing is fragile and race-prone.
+> **Important:** Route indices such as `routes/0/handle/0/...` can change when another app adds or removes a route. Use Caddy's `@id` to address each route by name (`/id/slip-sample-api`).
 
 #### Caddy Reconciliation on Startup
 

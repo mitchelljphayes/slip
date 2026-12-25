@@ -94,7 +94,7 @@ All `slip` commands must:
 - Use the contractual exit codes: 0 ok · 1 generic · 2 usage · 3 auth ·
   4 not-found · 5 deploy-failed · 6 timeout
 - Emit **prescriptive errors** — name the remedy, not just the failure
-  ("app 'myapp' not found — run `slip apply` to register it")
+  ("App 'myapp' not found. Run `slip apply` to register it.")
 - Stubs exit non-zero with "not yet implemented" on stderr (never
   `println!` + exit 0 — a green exit from a stub is lying state)
 
@@ -113,10 +113,8 @@ No usernames. Commit messages: conventional commits with the ticket ID:
 
 The v1.0 roadmap lives in Linear ("slip v1.0: Agent-Ready PaaS" project,
 milestones M1–M4). Tickets carry full context: spec, acceptance criteria,
-file:line refs, and citations to the field reports in `docs/` (the dogfooding
-evidence this roadmap is built on):
+file:line refs, and citations to the roadmap documents in `docs/`:
 
-- `docs/deployment-field-report.md`
 - `docs/hard-edges-field-report.md`
 - `docs/draft-iac-with-slip.md` (IaC design, reviewed by the infra agent)
 
