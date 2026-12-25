@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+### Added
+
+- `slip secrets sync` copies explicitly selected 1Password Environment keys
+  into an app's on-disk secret store. Uploads require `--server`. Use
+  `--dry-run` to validate the selection locally and rerun sync after rotation.
+  Sync never prunes other keys.
+
+### Security
+
+- Upgrade `slipd` to enable the server safeguards. The public secrets API
+  rejects writes and deletes for reserved `__` keys. Batch updates stage
+  all values first and attempt rollback on write failures.
+- Deploys and previews fail closed if app secrets or a configured env file
+  cannot be read, before stopping existing workloads or evicting previews.
+
 ## [0.2.5] - 2026-12-25
 
 ### Added

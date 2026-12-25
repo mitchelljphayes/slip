@@ -11,6 +11,7 @@ use tokio::io::AsyncBufReadExt;
 mod output;
 
 mod doctor_cmd;
+mod secrets_sync;
 mod server_init;
 
 /// slip CLI — manage apps, deploys, secrets, and status.
@@ -254,6 +255,8 @@ enum ServicesCommands {
 
 #[derive(Subcommand)]
 enum SecretsCommands {
+    /// Copy selected 1Password keys. Requires explicit --server unless using --dry-run.
+    Sync(secrets_sync::SyncArgs),
     /// List secret keys for an app.
     List {
         /// App name.
@@ -3722,20 +3725,20 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        Commands::Secrets(command) => {
-            let token = resolve_token(cli.token);
-            match command {
-                SecretsCommands::List { app } => {
-                    secrets_list(&server, &token, &app).await?;
-                }
-                SecretsCommands::Set { app, pairs } => {
-                    secrets_set(&server, &token, &app, pairs).await?;
-                }
-                SecretsCommands::Rm { app, key } => {
-                    secrets_rm(&server, &token, &app, &key).await?;
-                }
+        Commands::Secrets(command) => match command {
+            SecretsCommands::Sync(args) => {
+                args.run(cli.server.as_deref(), cli.token, cli.json).await
             }
-        }
+            SecretsCommands::List { app } => {
+                secrets_list(&server, &resolve_token(cli.token), &app).await?;
+            }
+            SecretsCommands::Set { app, pairs } => {
+                secrets_set(&server, &resolve_token(cli.token), &app, pairs).await?;
+            }
+            SecretsCommands::Rm { app, key } => {
+                secrets_rm(&server, &resolve_token(cli.token), &app, &key).await?;
+            }
+        },
         Commands::Previews(command) => {
             let token = resolve_token(cli.token);
             match command {
