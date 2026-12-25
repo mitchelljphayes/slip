@@ -3039,7 +3039,9 @@ async fn apply_command(
                 return Ok(());
             }
             // Fall through to apply the diff below
-            return apply_diff(&client, server, token, app, &diff, &repo_config, json).await;
+            let payload =
+                slip_core::diff::build_update_payload_for_server(&repo_config, &server_response);
+            return apply_diff(&client, server, token, app, &diff, &payload, json).await;
         } else if !create_resp.status().is_success() {
             let status_code = create_resp.status();
             let text = create_resp.text().await.unwrap_or_default();
@@ -3109,7 +3111,8 @@ async fn apply_command(
     }
 
     // 8. Apply: print diff summary, then PATCH
-    apply_diff(&client, server, token, app, &diff, &repo_config, json).await
+    let payload = slip_core::diff::build_update_payload_for_server(&repo_config, &server_response);
+    apply_diff(&client, server, token, app, &diff, &payload, json).await
 }
 
 /// Apply a computed diff via PATCH.
@@ -3119,7 +3122,7 @@ async fn apply_diff(
     token: &str,
     app: &str,
     diff: &slip_core::diff::ApplyDiff,
-    repo_config: &slip_core::RepoConfig,
+    update_payload: &serde_json::Value,
     json: bool,
 ) -> Result<(), anyhow::Error> {
     if json {
@@ -3128,12 +3131,11 @@ async fn apply_diff(
         println!("{}", slip_core::diff::render_human_diff(diff, true));
     }
 
-    let update_payload = slip_core::diff::build_update_payload(repo_config);
     let patch_url = format!("{server}/v1/apps/{app}");
     let patch_resp = client
         .patch(&patch_url)
         .header("Authorization", format!("Bearer {token}"))
-        .json(&update_payload)
+        .json(update_payload)
         .send()
         .await
         .context("HTTP request failed")?;

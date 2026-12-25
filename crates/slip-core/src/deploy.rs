@@ -398,6 +398,44 @@ pub async fn execute_deploy(state: Arc<AppState>, mut ctx: DeployContext) {
     }
 }
 
+async fn check_new_worker(
+    runtime: &dyn RuntimeBackend,
+    id: &str,
+) -> Result<bool, crate::error::RuntimeError> {
+    // Give immediate exits time to surface. Check restart history too, since
+    // the next process may already be running when we inspect it.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    runtime.worker_started_cleanly(id).await
+}
+
+async fn image_config(
+    runtime: &dyn RuntimeBackend,
+    image: &str,
+    tag: &str,
+    server: &AppConfig,
+) -> Result<Option<crate::merge::MergedConfig>, String> {
+    let bytes = match runtime.extract_file(image, tag, "/slip/slip.toml").await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) | Err(crate::error::RuntimeError::Unsupported(_)) => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "[config_extract_failed] failed to extract config from image: {e}"
+            ));
+        }
+    };
+    let repo = crate::repo_config::parse_repo_config(&bytes)
+        .map_err(|e| format!("[config_parse_failed] failed to parse repo config: {e}"))?;
+    if repo.app.name != server.app.name {
+        return Err(format!(
+            "[config_mismatch] repo config app name '{}' does not match deploy app '{}'",
+            repo.app.name, server.app.name
+        ));
+    }
+    crate::merge::merge_config(server, &repo)
+        .map(Some)
+        .map_err(|e| format!("[config_merge_failed] config merge failed: {e}"))
+}
+
 /// Inner deploy state machine — generic over trait objects so it can be driven
 /// from tests with mock implementations.
 pub(crate) async fn execute_deploy_inner(
@@ -484,58 +522,10 @@ pub(crate) async fn execute_deploy_inner(
     ctx.status = DeployStatus::Configuring;
     record_deploy(&shared, ctx);
 
-    let merged = match runtime
-        .extract_file(&ctx.image, &ctx.tag, "/slip/slip.toml")
-        .await
-    {
-        Ok(Some(bytes)) => {
-            tracing::info!(app = %app_name, "found repo config in image");
-            match crate::repo_config::parse_repo_config(&bytes) {
-                Ok(repo_config) => {
-                    if repo_config.app.name != app_name {
-                        ctx.fail(&format!(
-                            "[config_mismatch] repo config app name '{}' does not match deploy app '{}'",
-                            repo_config.app.name, app_name
-                        ));
-                        record_deploy(&shared, ctx);
-                        set_app_failed(shared.app_states, &app_name);
-                        return;
-                    }
-                    match crate::merge::merge_config(&app_config, &repo_config) {
-                        Ok(merged) => Some(merged),
-                        Err(e) => {
-                            ctx.fail(&format!("[config_merge_failed] config merge failed: {e}"));
-                            record_deploy(&shared, ctx);
-                            set_app_failed(shared.app_states, &app_name);
-                            return;
-                        }
-                    }
-                }
-                Err(e) => {
-                    ctx.fail(&format!(
-                        "[config_parse_failed] failed to parse repo config: {e}"
-                    ));
-                    record_deploy(&shared, ctx);
-                    set_app_failed(shared.app_states, &app_name);
-                    return;
-                }
-            }
-        }
-        Ok(None) => {
-            tracing::debug!(app = %app_name, "no repo config in image, using server config only");
-            None
-        }
-        Err(crate::error::RuntimeError::Unsupported(_)) => {
-            tracing::debug!(
-                app = %app_name,
-                "extract_file not supported by runtime, using server config only"
-            );
-            None
-        }
+    let merged = match image_config(runtime, &ctx.image, &ctx.tag, &app_config).await {
+        Ok(merged) => merged,
         Err(e) => {
-            ctx.fail(&format!(
-                "[config_extract_failed] failed to extract config from image: {e}"
-            ));
+            ctx.fail(&e);
             record_deploy(&shared, ctx);
             set_app_failed(shared.app_states, &app_name);
             return;
@@ -718,6 +708,7 @@ pub(crate) async fn execute_deploy_inner(
                     caddy,
                     health,
                     ctx,
+                    &app_config,
                     &effective_config,
                     &merged,
                     &env_vars,
@@ -966,12 +957,13 @@ async fn execute_blue_green_deploy_container(
 
     let new_port: u16;
     if is_worker {
-        // Workers: use container_is_running() instead of HTTP health check
+        // Workers have no HTTP endpoint; verify startup and restart history.
         new_port = 0;
         if let Some(ref id) = ctx.new_container_id {
-            match runtime.container_is_running(id).await {
+            match check_new_worker(runtime, id).await {
                 Ok(true) => {}
                 Ok(false) => {
+                    let _ = runtime.stop_and_remove(id).await;
                     tracing::error!(app = %app_name, container_id = %id, "worker container not running after start");
                     ctx.fail("[container_exited] worker container exited during start");
                     record_deploy(shared, ctx);
@@ -979,6 +971,7 @@ async fn execute_blue_green_deploy_container(
                     return;
                 }
                 Err(e) => {
+                    let _ = runtime.stop_and_remove(id).await;
                     tracing::error!(app = %app_name, error = %e, "failed to verify worker container state");
                     ctx.fail(&format!(
                         "[container_state_failed] worker container state check failed: {e}"
@@ -1548,6 +1541,7 @@ async fn execute_recreate_deploy_container(
     caddy: &dyn ReverseProxy,
     health: &dyn HealthCheck,
     ctx: &mut DeployContext,
+    server_config: &AppConfig,
     effective_config: &AppConfig,
     merged: &Option<crate::merge::MergedConfig>,
     env_vars: &[String],
@@ -1647,9 +1641,8 @@ async fn execute_recreate_deploy_container(
                 &old_container_id,
                 &old_tag,
                 effective_config,
-                &container_volumes,
+                server_config,
                 env_vars,
-                None,
             )
             .await;
             return;
@@ -1661,9 +1654,9 @@ async fn execute_recreate_deploy_container(
     record_deploy(shared, ctx);
 
     let health_ok = if is_worker {
-        // Workers: use container_is_running() instead of HTTP health check
+        // Workers have no HTTP endpoint; verify startup and restart history.
         if let Some(ref id) = ctx.new_container_id {
-            match runtime.container_is_running(id).await {
+            match check_new_worker(runtime, id).await {
                 Ok(true) => true,
                 Ok(false) => {
                     tracing::error!(app = app_name, container_id = %id, "worker container not running after start");
@@ -1711,9 +1704,8 @@ async fn execute_recreate_deploy_container(
             &old_container_id,
             &old_tag,
             effective_config,
-            &container_volumes,
+            server_config,
             env_vars,
-            None,
         )
         .await;
         return;
@@ -1759,9 +1751,8 @@ async fn execute_recreate_deploy_container(
             &old_container_id,
             &old_tag,
             effective_config,
-            &container_volumes,
+            server_config,
             env_vars,
-            None,
         )
         .await;
         return;
@@ -1851,9 +1842,8 @@ async fn rollback_recreate_container(
     old_container_id: &Option<String>,
     old_tag: &Option<String>,
     effective_config: &AppConfig,
-    container_volumes: &[crate::merge::MergedVolume],
+    server_config: &AppConfig,
     env_vars: &[String],
-    _new_container_id: Option<String>,
 ) {
     let old_port = {
         let states = shared.app_states.read().await;
@@ -1927,12 +1917,32 @@ async fn rollback_recreate_container(
             "Tier 2 rollback: creating container from previous_tag"
         );
 
+        let previous = match image_config(runtime, &ctx.image, prev_tag, server_config).await {
+            Ok(previous) => previous,
+            Err(error) => {
+                tracing::error!(app = app_name, %error, "cannot resolve previous image config");
+                ctx.rollback_failed = true;
+                ctx.fail(&format!(
+                    "[rollback_failed] cannot resolve previous image config: {error}"
+                ));
+                record_deploy(shared, ctx);
+                set_app_failed(shared.app_states, app_name);
+                return;
+            }
+        };
+        let effective_config = previous.as_ref().map_or(server_config, |m| &m.app);
+        let container_volumes = previous.as_ref().map_or(&[][..], |m| m.volumes.as_slice());
+        let worker = previous.as_ref().is_some_and(|m| m.kind == "worker");
         match runtime
             .create_and_start(ContainerStartOptions {
                 app_name,
                 image: &ctx.image,
                 tag: prev_tag,
-                container_port: effective_config.routing.port.unwrap_or(0),
+                container_port: if worker {
+                    0
+                } else {
+                    effective_config.routing.port.unwrap_or(0)
+                },
                 env_vars,
                 network: &effective_config.network.name,
                 resources: &effective_config.resources,
@@ -1944,8 +1954,13 @@ async fn rollback_recreate_container(
             .await
         {
             Ok((fallback_id, fallback_port)) => {
-                // Health check the fallback container
-                let fallback_healthy = if effective_config.health.path.is_some() {
+                // Let the outer timeout clean up the fallback during verification.
+                let failed_id = ctx.new_container_id.replace(fallback_id.clone());
+                let fallback_healthy = if worker {
+                    check_new_worker(runtime, &fallback_id)
+                        .await
+                        .unwrap_or(false)
+                } else if effective_config.health.path.is_some() {
                     health
                         .check(fallback_port, &effective_config.health)
                         .await
@@ -1954,10 +1969,12 @@ async fn rollback_recreate_container(
                     true
                 };
 
+                ctx.new_container_id = failed_id;
                 if fallback_healthy {
                     // Set route
-                    if effective_config.routing.domain.is_none()
-                        && effective_config.routing.routes.is_empty()
+                    if worker
+                        || (effective_config.routing.domain.is_none()
+                            && effective_config.routing.routes.is_empty())
                     {
                         // Worker — no route
                     } else if let Err(e) = caddy
@@ -1987,7 +2004,7 @@ async fn rollback_recreate_container(
                         let mut states = shared.app_states.write().await;
                         if let Some(app_state) = states.get_mut(app_name) {
                             app_state.current_container_id = Some(fallback_id);
-                            app_state.current_port = Some(fallback_port);
+                            app_state.current_port = (!worker).then_some(fallback_port);
                             app_state.current_tag = Some(prev_tag.clone());
                         }
                     }
@@ -2188,6 +2205,8 @@ mod tests {
 
     // ── Mock: RuntimeBackend ──────────────────────────────────────────────────
 
+    type RecordedStart = (String, Option<Vec<String>>, bool);
+
     /// Configurable mock for `RuntimeBackend`.
     struct MockDocker {
         /// Whether `pull_image` should succeed.
@@ -2242,6 +2261,9 @@ mod tests {
         recorded_oneshot_specs: Arc<Mutex<Vec<OneShotSpec>>>,
         /// Captured env vars passed to `create_and_start`.
         recorded_app_env: Arc<Mutex<Vec<Vec<String>>>>,
+        worker_restarted: bool,
+        previous_config: Option<Vec<u8>>,
+        starts: Mutex<Vec<RecordedStart>>,
     }
 
     impl MockDocker {
@@ -2271,6 +2293,9 @@ mod tests {
                 hung_oneshot: false,
                 recorded_oneshot_specs: Arc::new(Mutex::new(Vec::new())),
                 recorded_app_env: Arc::new(Mutex::new(Vec::new())),
+                worker_restarted: false,
+                previous_config: None,
+                starts: Mutex::new(Vec::new()),
             }
         }
 
@@ -2442,6 +2467,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(opts.env_vars.to_vec());
+            self.starts.lock().unwrap().push((
+                opts.tag.to_owned(),
+                opts.command.map(<[String]>::to_vec),
+                opts.security.read_only,
+            ));
             let result = Ok((self.container_id.clone(), self.container_port));
             Box::pin(async move { result })
         }
@@ -2517,6 +2547,18 @@ mod tests {
             Box::pin(async move { Ok(port) })
         }
 
+        fn worker_started_cleanly<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<bool, RuntimeError>> + Send + 'a>,
+        > {
+            if self.worker_restarted {
+                return Box::pin(async { Ok(false) });
+            }
+            self.container_is_running(id)
+        }
+
         fn container_is_running<'a>(
             &'a self,
             _container_id: &'a str,
@@ -2548,13 +2590,16 @@ mod tests {
         fn extract_file<'a>(
             &'a self,
             _image: &'a str,
-            _tag: &'a str,
+            tag: &'a str,
             path: &'a str,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<Output = Result<Option<Vec<u8>>, RuntimeError>> + Send + 'a,
             >,
         > {
+            if tag == "previous" {
+                return Box::pin(async move { Ok(self.previous_config.clone()) });
+            }
             // When in pod-support mode, route /slip/slip.toml to extract_result
             // and all other paths (e.g. the manifest) to manifest_extract_result.
             let result = if let Some(ref manifest_result) = self.manifest_extract_result
@@ -4385,6 +4430,101 @@ container = "web"
         let recorded = deploys.get("testapp").unwrap();
         assert_eq!(recorded.status, DeployStatus::Completed);
         assert!(recorded.error.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restarting_worker_never_replaces_old_worker() {
+        for strategy in ["blue-green", "recreate"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = test_slip_config(tmp.path().to_path_buf());
+            let mut app = test_app_config();
+            app.deploy.strategy = strategy.into();
+            app.routing.domain = None;
+            app.routing.port = None;
+            let apps = RwLock::new(HashMap::from([("testapp".into(), app)]));
+            let states = RwLock::new(HashMap::from([(
+                "testapp".into(),
+                AppRuntimeState {
+                    current_container_id: Some("old".into()),
+                    current_tag: Some("previous".into()),
+                    ..Default::default()
+                },
+            )]));
+            let deploys = DashMap::new();
+            let docker = MockDocker {
+                worker_restarted: true,
+                ..MockDocker::with_repo_config(b"[app]\nname='testapp'\nkind='worker'".to_vec())
+            };
+            let mut ctx = test_deploy_ctx();
+            execute_deploy_inner(
+                make_shared(&config, &apps, &states, &deploys),
+                &docker,
+                &MockCaddy::success(),
+                &MockHealth::passing(),
+                &mut ctx,
+            )
+            .await;
+            assert_eq!(ctx.status, DeployStatus::Failed);
+            assert_eq!(
+                states.read().await["testapp"]
+                    .current_container_id
+                    .as_deref(),
+                Some("old")
+            );
+            assert_eq!(docker.stop_count.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                docker.start_count.load(Ordering::SeqCst),
+                u32::from(strategy == "recreate")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tier_two_resolves_command_and_security_from_previous_image() {
+        for previous_command in [None, Some("old-server")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = test_slip_config(tmp.path().to_path_buf());
+            let apps = RwLock::new(HashMap::from([("testapp".into(), recreate_app_config())]));
+            let states = RwLock::new(HashMap::from([(
+                "testapp".into(),
+                AppRuntimeState {
+                    current_container_id: Some("old".into()),
+                    current_tag: Some("previous".into()),
+                    ..Default::default()
+                },
+            )]));
+            let deploys = DashMap::new();
+            let docker = MockDocker {
+                start_ok: false,
+                previous_config: previous_command.map(|cmd| format!("[app]\nname='testapp'\ncommand=['{cmd}']").into_bytes()),
+                ..MockDocker::with_repo_config(b"[app]\nname='testapp'\ncommand=['new-server']\n[security]\nread_only=true\n[health]\npath='/new'".to_vec())
+            };
+            let mut ctx = test_deploy_ctx();
+            execute_deploy_inner(
+                make_shared(&config, &apps, &states, &deploys),
+                &docker,
+                &MockCaddy::success(),
+                &MockHealth::failing(),
+                &mut ctx,
+            )
+            .await;
+            assert!(
+                ctx.error.as_deref().unwrap().contains("[rollback_tier2]"),
+                "{:?}",
+                ctx.error
+            );
+            assert_eq!(
+                *docker.starts.lock().unwrap(),
+                vec![
+                    ("v1.0.0".into(), Some(vec!["new-server".into()]), true),
+                    (
+                        "previous".into(),
+                        previous_command.map(|cmd| vec![cmd.into()]),
+                        false
+                    ),
+                ]
+            );
+        }
     }
 
     /// Recreate with health check failure: old container should be restarted.

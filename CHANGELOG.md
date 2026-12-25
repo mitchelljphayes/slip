@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reject workers that restart during startup before replacing the previous worker.
+- Preserve memory and CPU limits when `slip apply` updates older servers.
+- Use the previous image’s configuration during recreate fallback.
+- Honor Podman tmpfs ownership when both IDs match the configured container user.
+
 ## [0.2.0] - 2026-12-07
 
 Slip can now run managed PostgreSQL 18.4 and provision isolated databases

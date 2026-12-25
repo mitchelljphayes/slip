@@ -415,6 +415,15 @@ pub trait RuntimeBackend: Send + Sync {
         container_id: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RuntimeError>> + Send + 'a>>;
 
+    /// Check a newly created worker for restarts during the startup window.
+    fn worker_started_cleanly<'a>(
+        &'a self,
+        container_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, RuntimeError>> + Send + 'a>>
+    {
+        self.container_is_running(container_id)
+    }
+
     /// Check if a container is currently running.
     fn container_is_running<'a>(
         &'a self,

@@ -8993,7 +8993,7 @@ timeout = "90s"
         assert_eq!(status, StatusCode::OK, "body: {patched}");
 
         // 4. `slip apply` round-trip removing security, pids_limit, command via
-        //    build_update_payload: clears those three while preserving unmanaged memory & cpus,
+        //    build_update_payload_for_server: clears those three while preserving unmanaged memory & cpus,
         //    and re-running compute_diff yields zero diff.
         let env_only_repo: crate::repo_config::RepoConfig = toml::from_str(
             r#"
@@ -9020,7 +9020,7 @@ LOG_LEVEL = "debug"
                 .any(|op| op.path().to_string().starts_with("/security/"))
         );
 
-        let update_payload = crate::diff::build_update_payload(&env_only_repo);
+        let update_payload = crate::diff::build_update_payload_for_server(&env_only_repo, &before);
         let (status, cleared_val) =
             send_json_request(&state, "PATCH", "/v1/apps/jobs", update_payload).await;
         assert_eq!(status, StatusCode::OK, "body: {cleared_val}");
