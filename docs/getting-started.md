@@ -345,10 +345,9 @@ order (see `crates/slip-core/src/api.rs:1020`):
 2. **Global `[auth].secret`** from `slip.toml` — fallback if no per-app secret.
 
 > **`slip secrets set <app> SLIP_SECRET=…` does NOT affect webhook auth.**
-> That command writes to the *env-injection* store. The value is injected into
-> the container as an environment variable named `SLIP_SECRET` — it has nothing
-> to do with HMAC signature verification. This is the root cause of the 401
-> errors documented in [deployment-field-report.md §3.1](deployment-field-report.md).
+> This command sets the `SLIP_SECRET` environment variable inside the container.
+> If you sign the webhook using a value that differs from the configured
+> signing secret, slip returns HTTP 401.
 
 To set a per-app webhook secret, add `secret` under `[app]` in the app's
 TOML file:
