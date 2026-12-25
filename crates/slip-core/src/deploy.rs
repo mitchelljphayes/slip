@@ -15,7 +15,7 @@ use crate::config::{AppConfig, SlipConfig};
 use crate::db::Db;
 use crate::error::HealthError;
 use crate::health::HealthCheck;
-use crate::runtime::{OneShotResult, OneShotSpec, RuntimeBackend};
+use crate::runtime::{ContainerStartOptions, OneShotResult, OneShotSpec, RuntimeBackend};
 use crate::state;
 
 /// Format a [`HealthError`] into a SLIP-91 terminal-tagged reason string.
@@ -1030,16 +1030,19 @@ async fn execute_blue_green_deploy_container(
         .unwrap_or_default();
 
     match runtime
-        .create_and_start(
+        .create_and_start(ContainerStartOptions {
             app_name,
-            &ctx.image,
-            &ctx.tag,
-            resolve_container_port(effective_config, merged, is_worker),
-            env_vars.to_vec(),
-            &effective_config.network.name,
-            &effective_config.resources,
-            &container_volumes,
-        )
+            image: &ctx.image,
+            tag: &ctx.tag,
+            container_port: resolve_container_port(effective_config, merged, is_worker),
+            env_vars,
+            network: &effective_config.network.name,
+            resources: &effective_config.resources,
+            volumes: &container_volumes,
+            security: &effective_config.security,
+            command: effective_config.app.command.as_deref(),
+            restart_unless_stopped: true,
+        })
         .await
     {
         Ok((container_id, port)) => {
@@ -1755,16 +1758,19 @@ async fn execute_recreate_deploy_container(
     record_deploy(shared, ctx);
 
     let create_result = runtime
-        .create_and_start(
+        .create_and_start(ContainerStartOptions {
             app_name,
-            &ctx.image,
-            &ctx.tag,
-            resolve_container_port(effective_config, merged, is_worker),
-            env_vars.to_vec(),
-            &effective_config.network.name,
-            &effective_config.resources,
-            &container_volumes,
-        )
+            image: &ctx.image,
+            tag: &ctx.tag,
+            container_port: resolve_container_port(effective_config, merged, is_worker),
+            env_vars,
+            network: &effective_config.network.name,
+            resources: &effective_config.resources,
+            volumes: &container_volumes,
+            security: &effective_config.security,
+            command: effective_config.app.command.as_deref(),
+            restart_unless_stopped: true,
+        })
         .await;
 
     let (new_container_id, new_port) = match create_result {
@@ -2052,16 +2058,19 @@ async fn rollback_recreate_container(
         );
 
         match runtime
-            .create_and_start(
+            .create_and_start(ContainerStartOptions {
                 app_name,
-                &ctx.image,
-                prev_tag,
-                resolve_container_port(effective_config, &None, false),
-                env_vars.to_vec(),
-                &effective_config.network.name,
-                &effective_config.resources,
-                container_volumes,
-            )
+                image: &ctx.image,
+                tag: prev_tag,
+                container_port: resolve_container_port(effective_config, &None, false),
+                env_vars,
+                network: &effective_config.network.name,
+                resources: &effective_config.resources,
+                volumes: container_volumes,
+                security: &effective_config.security,
+                command: effective_config.app.command.as_deref(),
+                restart_unless_stopped: true,
+            })
             .await
         {
             Ok((fallback_id, fallback_port)) => {
@@ -2537,14 +2546,7 @@ mod tests {
 
         fn create_and_start<'a>(
             &'a self,
-            _app_name: &'a str,
-            _image: &'a str,
-            _tag: &'a str,
-            _container_port: u16,
-            env_vars: Vec<String>,
-            _network: &'a str,
-            _resources: &'a crate::config::ResourceConfig,
-            _volumes: &'a [crate::merge::MergedVolume],
+            opts: ContainerStartOptions<'a>,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(String, u16), RuntimeError>> + Send + 'a>,
         > {
@@ -2552,7 +2554,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push("create_and_start".to_string());
-            self.recorded_app_env.lock().unwrap().push(env_vars);
+            self.recorded_app_env
+                .lock()
+                .unwrap()
+                .push(opts.env_vars.to_vec());
             let result = Ok((self.container_id.clone(), self.container_port));
             Box::pin(async move { result })
         }
@@ -3019,6 +3024,7 @@ mod tests {
                 name: "testapp".to_string(),
                 image: "ghcr.io/org/testapp".to_string(),
                 secret: None,
+                command: None,
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
@@ -3046,6 +3052,7 @@ mod tests {
             env: HashMap::new(),
             env_file: None,
             resources: ResourceConfig::default(),
+            security: crate::config::AppSecurityConfig::default(),
             network: crate::config::NetworkConfig::default(),
             preview: None,
             volumes: Vec::new(),
@@ -4235,6 +4242,7 @@ container = "web"
                 name: "testapp".to_string(),
                 image: "ghcr.io/org/testapp".to_string(),
                 secret: None,
+                command: None,
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
@@ -4251,6 +4259,7 @@ container = "web"
             ]),
             env_file: None,
             resources: ResourceConfig::default(),
+            security: crate::config::AppSecurityConfig::default(),
             network: crate::config::NetworkConfig::default(),
             preview: None,
             volumes: Vec::new(),
@@ -4277,6 +4286,7 @@ container = "web"
                 name: "testapp".to_string(),
                 image: "ghcr.io/org/testapp".to_string(),
                 secret: None,
+                command: None,
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
@@ -4290,6 +4300,7 @@ container = "web"
             env: HashMap::from([("KEY_A".to_string(), "val_a".to_string())]),
             env_file: None,
             resources: ResourceConfig::default(),
+            security: crate::config::AppSecurityConfig::default(),
             network: crate::config::NetworkConfig::default(),
             preview: None,
             volumes: Vec::new(),
@@ -4315,6 +4326,7 @@ container = "web"
                 name: "testapp".to_string(),
                 image: "ghcr.io/org/testapp".to_string(),
                 secret: None,
+                command: None,
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
@@ -4328,6 +4340,7 @@ container = "web"
             env: HashMap::from([("DB_URL".to_string(), "env-value".to_string())]),
             env_file: None,
             resources: ResourceConfig::default(),
+            security: crate::config::AppSecurityConfig::default(),
             network: crate::config::NetworkConfig::default(),
             preview: None,
             volumes: Vec::new(),
@@ -4348,6 +4361,7 @@ container = "web"
                 name: "testapp".to_string(),
                 image: "ghcr.io/org/testapp".to_string(),
                 secret: None,
+                command: None,
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
@@ -4361,6 +4375,7 @@ container = "web"
             env: HashMap::from([("KEY_A".to_string(), "val_a".to_string())]),
             env_file: None,
             resources: ResourceConfig::default(),
+            security: crate::config::AppSecurityConfig::default(),
             network: crate::config::NetworkConfig::default(),
             preview: None,
             volumes: Vec::new(),

@@ -208,6 +208,7 @@ fn test_app_config(name: &str, domain: &str) -> AppConfig {
             name: name.to_string(),
             image: "nginx".to_string(),
             secret: None,
+            command: None,
         },
         routing: RoutingConfig {
             domain: Some(domain.to_string()),
@@ -221,6 +222,7 @@ fn test_app_config(name: &str, domain: &str) -> AppConfig {
         env: HashMap::new(),
         env_file: None,
         resources: ResourceConfig::default(),
+        security: Default::default(),
         network: NetworkConfig::default(),
         preview: None,
         volumes: vec![],

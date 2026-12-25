@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Container controls (#74, Brandon Cook).** Docker and Podman apps can set
+  `[app].command` as an argument array and limit the number of processes with
+  `pids_limit`. The optional `[security]` section supports a non-root user,
+  a read-only root filesystem, `no_new_privileges`, dropped capabilities,
+  and tmpfs mounts. These controls also apply to preview containers.
+- **Loopback HTTP routing (#75, Brandon Cook).** Set `routing.listen` to an
+  address such as `127.0.0.1:14889` to serve an app through Caddy without a
+  public domain. Individual `[[routing.routes]]` entries also accept `listen`.
+  Listeners require a unique IPv4 or IPv6 loopback address and port, and
+  cannot share a route with a hostname or TLS settings.
+
+### Changed
+
+- **Container restarts (#74, Brandon Cook).** Newly created app containers
+  use the `unless-stopped` restart policy. Preview containers use `no`.
+
 ## [0.2.0] - 2026-12-07
 
 Slip can now run managed PostgreSQL 18.4 and provision isolated databases

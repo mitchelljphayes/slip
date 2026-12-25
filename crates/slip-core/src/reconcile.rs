@@ -606,6 +606,7 @@ mod tests {
                 name: "test-app".to_string(),
                 image: "nginx".to_string(),
                 secret: None,
+                command: None,
             },
             routing: RoutingConfig {
                 domain: Some(domain.to_string()),
@@ -619,6 +620,7 @@ mod tests {
             env: HashMap::new(),
             env_file: None,
             resources: ResourceConfig::default(),
+            security: Default::default(),
             network: NetworkConfig::default(),
             preview: None,
             volumes: vec![],
