@@ -554,7 +554,29 @@ pub fn render_human_diff(diff: &ApplyDiff, redact_env: bool) -> String {
     lines.join("\n")
 }
 
-/// Build a full `UpdateAppRequest` JSON payload from repo config fields.
+/// Build a PATCH against the observed server state, including PID limit removals.
+pub fn build_update_payload_for_server(repo: &RepoConfig, server: &AppResponse) -> Value {
+    let mut payload = build_update_payload(repo);
+    let current = &server.resources;
+    if current.pids_limit.is_some() {
+        if payload["resources"].get("pids_limit").is_none() {
+            payload["resources"]["pids_limit"] = Value::Null;
+        }
+    } else if let Some(Value::Object(resources)) = payload.get_mut("resources") {
+        // Older servers replace the entire resources object and ignore pids_limit.
+        // Carry forward unmanaged siblings when sending a partial update.
+        for (key, value) in [("memory", &current.memory), ("cpus", &current.cpus)] {
+            if let Some(value) = value {
+                resources
+                    .entry(key)
+                    .or_insert_with(|| Value::String(value.clone()));
+            }
+        }
+    }
+    payload
+}
+
+/// Build an `UpdateAppRequest` JSON payload from repo config fields.
 ///
 /// Uses full-replace semantics for env, volumes, and routes.
 pub fn build_update_payload(repo: &RepoConfig) -> Value {
@@ -627,25 +649,12 @@ pub fn build_update_payload(repo: &RepoConfig) -> Value {
         payload["health"] = h;
     }
 
-    // Resources: omit unmanaged memory/cpus when None so PATCH preserves
-    // server-side values, while always emitting pids_limit (number or null)
-    // to match compute_diff's explicit-clear semantics.
-    let mut r = serde_json::Map::new();
-    if let Some(ref res) = repo.defaults.resources {
-        if let Some(ref mem) = res.memory {
-            r.insert("memory".to_string(), Value::String(mem.clone()));
-        }
-        if let Some(ref cpus) = res.cpus {
-            r.insert("cpus".to_string(), Value::String(cpus.clone()));
-        }
-        r.insert(
-            "pids_limit".to_string(),
-            res.pids_limit.map(Value::from).unwrap_or(Value::Null),
-        );
-    } else {
-        r.insert("pids_limit".to_string(), Value::Null);
+    // Even an empty object resets all limits on legacy servers.
+    if let Some(ref res) = repo.defaults.resources
+        && res != &ResourceConfig::default()
+    {
+        payload["resources"] = serde_json::to_value(res).expect("ResourceConfig is serializable");
     }
-    payload["resources"] = Value::Object(r);
 
     // Security (full replace: default empty config clears server hardening)
     payload["security"] =
@@ -1989,7 +1998,7 @@ mod tests {
                 .any(|op| op.path() == "/resources/memory" || op.path() == "/resources/cpus")
         );
 
-        let update = build_update_payload(&env_only_repo);
+        let update = build_update_payload_for_server(&env_only_repo, &server_with_mem);
         assert_eq!(update["command"], Value::Null);
         assert_eq!(update["resources"]["pids_limit"], Value::Null);
         assert!(update["resources"].get("memory").is_none());
@@ -2004,6 +2013,27 @@ mod tests {
         assert_eq!(res.cpus, None);
         assert_eq!(res.pids_limit, Some(None));
         assert_eq!(parsed.security, Some(Some(AppSecurityConfig::default())));
+    }
+
+    #[test]
+    fn legacy_resource_replacement_preserves_unmanaged_limits() {
+        let server = make_server(|s| {
+            s.resources.memory = Some("512m".into());
+            s.resources.cpus = Some("1.0".into());
+        });
+        let mut repo = make_repo(|r| {
+            r.env.insert("FOO".into(), "bar".into());
+        });
+        let update = build_update_payload_for_server(&repo, &server);
+        assert!(update.get("resources").is_none());
+        repo.defaults.resources = Some(ResourceConfig {
+            pids_limit: Some(64),
+            ..Default::default()
+        });
+        let update = build_update_payload_for_server(&repo, &server);
+        assert_eq!(update["resources"]["memory"], "512m");
+        assert_eq!(update["resources"]["cpus"], "1.0");
+        assert_eq!(update["resources"]["pids_limit"], 64);
     }
 
     #[test]

@@ -141,9 +141,9 @@ impl DockerClient {
         let info = self.docker.inspect_container(&container_id, None).await?;
 
         // Verify the container is actually running (not crashed immediately)
-        let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
-        if !running {
+        if !app_is_running(&info) {
             warn!(container_id, "container is not running after start");
+            let _ = self.stop_and_remove(&container_id).await;
             return Err(DockerError::ContainerNotRunning(container_id));
         }
 
@@ -234,8 +234,7 @@ impl DockerClient {
     /// Returns `Err` if the inspect call fails (e.g., container not found).
     pub async fn container_is_running(&self, container_id: &str) -> Result<bool, DockerError> {
         let info = self.docker.inspect_container(container_id, None).await?;
-        let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
-        Ok(running)
+        Ok(app_is_running(&info))
     }
 
     /// Extract a file from an image without starting a container.
@@ -407,19 +406,59 @@ impl DockerClient {
 
 // ─── Shared app container config builder (Docker + Podman) ───────────────────
 
+pub(crate) fn app_is_running(info: &ContainerInspectResponse) -> bool {
+    info.state
+        .as_ref()
+        .is_some_and(|state| state.running == Some(true) && state.restarting != Some(true))
+}
+
+pub(crate) fn worker_started_cleanly(info: &ContainerInspectResponse) -> bool {
+    app_is_running(info) && info.restart_count.unwrap_or_default() == 0
+}
+
+// Podman 5.7 rejects uid=/gid= in tmpfs options. On tmpfs, its U option
+// assigns both IDs from the process user. Never infer a missing ID.
+fn podman_tmpfs_options(options: &str, user: Option<&str>) -> Result<String, ConfigError> {
+    let mut flags = Vec::new();
+    let mut uid = None;
+    let mut gid = None;
+    for flag in options.split(',') {
+        match flag.split_once('=') {
+            Some(("uid", value)) if uid.is_none() => uid = Some(value),
+            Some(("gid", value)) if gid.is_none() => gid = Some(value),
+            Some(("uid" | "gid", _)) => {
+                return Err(ConfigError::Internal(
+                    "duplicate Podman tmpfs ownership option".into(),
+                ));
+            }
+            _ => flags.push(flag),
+        }
+    }
+    match (uid, gid) {
+        (None, None) => {}
+        (Some(uid), Some(gid)) if Some((uid, gid)) == user.and_then(|u| u.split_once(':')) => {
+            flags.push("U");
+        }
+        _ => {
+            return Err(ConfigError::Internal(
+                "Podman tmpfs uid and gid must both match numeric security.user (uid:gid)".into(),
+            ));
+        }
+    }
+    Ok(flags.join(","))
+}
+
 /// Build the container name and Bollard [`Config`] for an app container.
 ///
 /// Shared by both [`DockerClient`] and [`crate::podman::PodmanBackend`] so
 /// restart policy, `[security]`, `[resources].pids_limit`, and `[app].command`
 /// behave identically across runtimes.
 ///
-/// `with_docker_log_rotation` enables Docker's `json-file` log driver with
-/// `max-size=10m` and `max-file=3`. Podman passes `false` to preserve its
-/// default log driver (`journald`/`k8s-file`), since Podman's Docker-compat
-/// API does not uniformly accept Docker's `json-file` / `max-file` options.
+/// Docker uses bounded json-file logs and explicit tmpfs ownership;
+/// Podman keeps its default log driver and uses its native tmpfs options.
 pub(crate) fn build_app_container_config(
     opts: &ContainerStartOptions<'_>,
-    with_docker_log_rotation: bool,
+    is_docker: bool,
 ) -> Result<(String, Config<String>), ConfigError> {
     validate_app_command(opts.command)?;
     validate_resource_config(opts.resources)?;
@@ -497,7 +536,7 @@ pub(crate) fn build_app_container_config(
     });
 
     // Bounded log rotation for Docker's default json-file driver.
-    let log_config = if with_docker_log_rotation {
+    let log_config = if is_docker {
         Some(HostConfigLogConfig {
             typ: Some("json-file".to_string()),
             config: Some(HashMap::from([
@@ -531,7 +570,12 @@ pub(crate) fn build_app_container_config(
         let mut map = HashMap::with_capacity(opts.security.tmpfs.len());
         for entry in &opts.security.tmpfs {
             let (target, options) = parse_tmpfs_entry(entry)?;
-            map.insert(target.to_string(), options.to_string());
+            let options = if is_docker {
+                options.to_string()
+            } else {
+                podman_tmpfs_options(options, opts.security.user.as_deref())?
+            };
+            map.insert(target.to_string(), options);
         }
         Some(map)
     };
@@ -698,6 +742,20 @@ impl RuntimeBackend for DockerClient {
             DockerClient::stop_and_remove(self, container_id)
                 .await
                 .map_err(RuntimeError::from)
+        })
+    }
+
+    fn worker_started_cleanly<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<bool, RuntimeError>> + Send + 'a>> {
+        Box::pin(async move {
+            let info = self
+                .docker
+                .inspect_container(id, None)
+                .await
+                .map_err(DockerError::Api)?;
+            Ok(worker_started_cleanly(&info))
         })
     }
 
@@ -1893,6 +1951,35 @@ mod tests {
     // ── Shared Bollard container config builder tests ────────────────────────
 
     #[test]
+    fn worker_rejects_restart_backoff_and_restarted_processes() {
+        let mut info = ContainerInspectResponse {
+            state: Some(bollard::models::ContainerState {
+                running: Some(true),
+                restarting: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!app_is_running(&info));
+        assert!(!worker_started_cleanly(&info));
+        info.state.as_mut().unwrap().restarting = Some(false);
+        info.restart_count = Some(1);
+        assert!(app_is_running(&info));
+        assert!(!worker_started_cleanly(&info));
+        info.restart_count = Some(0);
+        assert!(worker_started_cleanly(&info));
+    }
+
+    #[test]
+    fn podman_tmpfs_never_substitutes_different_ownership() {
+        for options in ["uid=1", "gid=2", "uid=1,gid=3", "uid=1,uid=1,gid=2"] {
+            assert!(podman_tmpfs_options(options, Some("1:2")).is_err());
+        }
+        assert!(podman_tmpfs_options("uid=1,gid=2", None).is_err());
+        assert_eq!(podman_tmpfs_options("rw,nodev", None).unwrap(), "rw,nodev");
+    }
+
+    #[test]
     fn build_app_container_config_applies_hardening_defaults_and_runtime_diff() {
         let env_vars = vec!["NODE_ENV=production".to_string()];
         let resources = crate::config::ResourceConfig {
@@ -1964,6 +2051,10 @@ mod tests {
             Some(RestartPolicyNameEnum::UNLESS_STOPPED)
         );
         assert!(podman_hc.log_config.is_none());
+        assert_eq!(
+            podman_hc.tmpfs.as_ref().unwrap()["/tmp"],
+            "rw,nosuid,nodev,size=128m,U"
+        );
         assert_eq!(podman_hc.readonly_rootfs, Some(true));
         assert_eq!(podman_hc.pids_limit, Some(64));
         assert_eq!(podman_cfg.user.as_deref(), Some("1000:1000"));

@@ -396,12 +396,12 @@ impl RuntimeBackend for PodmanBackend {
                 .await
                 .map_err(|e| RuntimeError::ContainerError(e.to_string()))?;
 
-            let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
-            if !running {
+            if !crate::docker::app_is_running(&info) {
                 warn!(
                     container_id,
                     "container is not running after start (podman)"
                 );
+                let _ = self.stop_and_remove(&container_id).await;
                 return Err(RuntimeError::ContainerNotRunning(container_id));
             }
 
@@ -515,6 +515,20 @@ impl RuntimeBackend for PodmanBackend {
         })
     }
 
+    fn worker_started_cleanly<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<bool, RuntimeError>> + Send + 'a>> {
+        Box::pin(async move {
+            let info = self
+                .client
+                .inspect_container(id, None)
+                .await
+                .map_err(|e| RuntimeError::ContainerError(e.to_string()))?;
+            Ok(crate::docker::worker_started_cleanly(&info))
+        })
+    }
+
     fn container_is_running<'a>(
         &'a self,
         container_id: &'a str,
@@ -525,8 +539,7 @@ impl RuntimeBackend for PodmanBackend {
                 .inspect_container(container_id, None)
                 .await
                 .map_err(|e| RuntimeError::ContainerError(e.to_string()))?;
-            let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
-            Ok(running)
+            Ok(crate::docker::app_is_running(&info))
         })
     }
 
