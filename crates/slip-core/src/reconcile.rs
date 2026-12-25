@@ -10,7 +10,7 @@
 //! Key properties:
 //! - **Collect-and-continue**: a failed route does not prevent subsequent
 //!   routes from being applied (fixes the fail-fast bug at `caddy.rs:475`).
-//! - **Per-route retry with backoff**: each route gets exponential backoff +
+//! - **Per-app retry with backoff**: each app's route set gets exponential backoff +
 //!   jitter via `backon` before being reported as failed.
 //! - **Structured per-route logging**: every failure carries `app` and
 //!   `route_id` tracing fields (fixes HE #6).
@@ -101,7 +101,7 @@ impl ReconcileContext {
     }
 }
 
-/// Build the default backoff for a single route's retry.
+/// Build the default backoff for one app's route set.
 ///
 /// 500ms min, 5s max, 3 retries, jitter, 15s total cap.
 pub fn default_backoff() -> ExponentialBuilder {
@@ -157,7 +157,7 @@ pub async fn reconcile_loop(
 ///
 /// Snapshots state under short-lived read locks (dropped before any I/O),
 /// re-applies infrastructure idempotently (bootstrap, deploy-webhook, TLS),
-/// then re-applies each app route with retry + collect-and-continue.
+/// then re-applies each app's routes together and collects failures.
 pub async fn run_reconcile(state: &AppState) -> ReconcileSummary {
     let ctx = ReconcileContext::from_state(state).await;
     reconcile_tick(&ctx, &default_backoff()).await
@@ -245,18 +245,8 @@ pub async fn reconcile_tick(
     summary
 }
 
-/// Re-apply every running app's Caddy routes, retrying each route with
-/// exponential backoff. Collects failures without aborting (fixes the
-/// fail-fast bug in `CaddyClient::reconcile`).
-///
-/// Preserves per-app route slot indices (`0..n`) for multi-route apps and
-/// supports both `:443` hostname routes and loopback `routing.listen` servers.
-///
-/// Both the live loop ([`run_reconcile`]) and startup (see `slipd::main`)
-/// call this. Each failure is logged with `app` and `route_id` tracing
-/// fields and recorded in the returned [`ReconcileSummary`].
 /// Collect per-route reconciliation entries for all running apps, preserving
-/// each app's slot index (`0..n`).
+/// each app's slot index (`0..n`). Never apply an incomplete route set.
 pub(crate) fn collect_running_app_routes(
     states: &HashMap<String, AppRuntimeState>,
     app_configs: &HashMap<String, AppConfig>,
@@ -271,7 +261,7 @@ pub(crate) fn collect_running_app_routes(
                             app = %app_name,
                             listen = %l,
                             error = %e,
-                            "invalid listen address, skipping route"
+                            "invalid listen address, skipping app reconciliation"
                         );
                         None
                     }
@@ -291,7 +281,7 @@ pub(crate) fn collect_running_app_routes(
                     .current_routes
                     .iter()
                     .enumerate()
-                    .filter_map(|(idx, r)| {
+                    .map(|(idx, r)| {
                         let listen = parse_listen(app_name, r.listen.as_deref())?;
                         Some((
                             app_name.clone(),
@@ -303,7 +293,7 @@ pub(crate) fn collect_running_app_routes(
                             },
                         ))
                     })
-                    .collect()
+                    .collect::<Option<_>>()?
             } else {
                 let port = state.current_port?;
                 let Some(config) = app_configs.get(app_name) else {
@@ -318,7 +308,7 @@ pub(crate) fn collect_running_app_routes(
                     .effective_routes()
                     .into_iter()
                     .enumerate()
-                    .filter_map(|(idx, r)| {
+                    .map(|(idx, r)| {
                         let listen = parse_listen(app_name, r.listen.as_deref())?;
                         Some((
                             app_name.clone(),
@@ -330,7 +320,7 @@ pub(crate) fn collect_running_app_routes(
                             },
                         ))
                     })
-                    .collect()
+                    .collect::<Option<_>>()?
             };
             Some(app_routes)
         })
@@ -338,6 +328,7 @@ pub(crate) fn collect_running_app_routes(
         .collect()
 }
 
+/// Retry each app atomically and report failures per route, continuing with other apps.
 pub async fn reconcile_app_routes(
     caddy: &CaddyClient,
     states: &HashMap<String, AppRuntimeState>,
@@ -358,61 +349,31 @@ pub async fn reconcile_app_routes(
 
     tracing::info!(route_count = routes.len(), "reconciling caddy routes");
 
-    for (app_name, idx, route) in &routes {
-        let route_id = if route.listen.is_some() {
-            format!("slip-listen-{app_name}-{idx}")
-        } else {
-            format!("slip-{app_name}-{idx}")
-        };
-
-        let _span = tracing::info_span!(
-            "reconcile_route",
-            app = %app_name,
-            route_id = %route_id,
-        );
-
-        match reconcile_route_with_retry(caddy, app_name, *idx, route, backoff).await {
-            Ok(()) => {
-                summary.routes_ok += 1;
-            }
+    // Collection emits contiguous slots per app. A retry must include the
+    // entire set: applying just one side of a socket swap would conflict.
+    for group in routes.chunk_by(|a, b| a.0 == b.0) {
+        let app_name = &group[0].0;
+        let desired: Vec<_> = group.iter().map(|(_, _, r)| r.clone()).collect();
+        let result = (|| caddy.set_routes(app_name, &desired))
+            .retry(*backoff)
+            .await;
+        match result {
+            Ok(()) => summary.routes_ok += group.len(),
             Err(err) => {
-                tracing::warn!(
-                    app = %app_name,
-                    route_id = %route_id,
-                    error = %err,
-                    "route reconcile failed after retries"
-                );
-                summary.routes_failed += 1;
-                summary.failures.push(RouteFailure {
-                    app: app_name.clone(),
-                    route_id,
-                    error: err,
-                });
+                summary.routes_failed += group.len();
+                for (_, index, route) in group {
+                    let route_id = route.id(app_name, *index);
+                    tracing::warn!(app = %app_name, %route_id, error = %err, "route reconcile failed after retries");
+                    summary.failures.push(RouteFailure {
+                        app: app_name.clone(),
+                        route_id,
+                        error: err.to_string(),
+                    });
+                }
             }
         }
     }
-
     summary
-}
-
-/// Re-apply a single route at slot `index` with exponential backoff retry.
-///
-/// Uses `backon`'s `Retryable` trait on an async closure that calls
-/// `set_route_at`. Returns `Err(String)` after all retries are exhausted.
-async fn reconcile_route_with_retry(
-    caddy: &CaddyClient,
-    app_name: &str,
-    index: usize,
-    route: &Route,
-    backoff: &ExponentialBuilder,
-) -> Result<(), String> {
-    let result = (|| async { caddy.set_route_at(app_name, index, route).await })
-        .retry(*backoff)
-        .await;
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => Err(format!("{e}")),
-    }
 }
 
 /// Re-apply per-app TLS automation policies based on routing config.
@@ -591,7 +552,6 @@ impl CommandRunner for RealCommandRunner {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::sync::Mutex;
 
     type MockState = Arc<Mutex<HashMap<String, serde_json::Value>>>;
@@ -637,437 +597,19 @@ mod tests {
 
     // ── Mock Caddy (in-process axum server) ──────────────────────────────────
 
-    async fn start_mock_caddy() -> (u16, MockState) {
-        use axum::{
-            Router,
-            extract::{Path, State},
-            http::StatusCode,
-            routing::{get, post},
-        };
+    use crate::caddy::tests::start_mock_caddy;
 
-        async fn mock_get_server(State(s): State<MockState>) -> StatusCode {
-            let map = s.lock().await;
-            if map.contains_key("__server__") {
-                StatusCode::OK
-            } else {
-                StatusCode::NOT_FOUND
-            }
-        }
-
-        async fn mock_get_config(
-            State(s): State<MockState>,
-        ) -> (StatusCode, axum::Json<serde_json::Value>) {
-            let map = s.lock().await;
-            let mut servers = serde_json::Map::new();
-            if let Some(server) = map.get("__server__") {
-                servers.insert("slip".to_string(), server.clone());
-            }
-            for (k, v) in map.iter() {
-                if let Some(name) = k.strip_prefix("srv:") {
-                    servers.insert(name.to_string(), v.clone());
-                }
-            }
-            if servers.is_empty() {
-                (
-                    StatusCode::OK,
-                    axum::Json(serde_json::json!({"admin": {"listen": "localhost:2019"}})),
-                )
-            } else {
-                (
-                    StatusCode::OK,
-                    axum::Json(serde_json::json!({
-                        "apps": {"http": {"servers": servers}}
-                    })),
-                )
-            }
-        }
-
-        async fn mock_load_config(
-            State(s): State<MockState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            if let Some(servers) = body
-                .pointer("/apps/http/servers")
-                .and_then(|v| v.as_object())
-            {
-                let mut map = s.lock().await;
-                for (name, val) in servers {
-                    let key = if name == "slip" {
-                        "__server__".to_string()
-                    } else {
-                        format!("srv:{name}")
-                    };
-                    map.insert(key, val.clone());
-                }
-            }
-            StatusCode::OK
-        }
-
-        async fn mock_get_named_server(
-            State(s): State<MockState>,
-            Path(name): Path<String>,
-        ) -> (StatusCode, axum::Json<serde_json::Value>) {
-            let key = if name == "slip" {
-                "__server__".to_string()
-            } else {
-                format!("srv:{name}")
-            };
-            let map = s.lock().await;
-            if let Some(v) = map.get(&key) {
-                (StatusCode::OK, axum::Json(v.clone()))
-            } else {
-                (StatusCode::NOT_FOUND, axum::Json(serde_json::json!(null)))
-            }
-        }
-
-        async fn mock_upsert_named_server(
-            State(s): State<MockState>,
-            Path(name): Path<String>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let key = if name == "slip" {
-                "__server__".to_string()
-            } else {
-                format!("srv:{name}")
-            };
-            s.lock().await.insert(key, body);
-            StatusCode::OK
-        }
-
-        async fn mock_delete_named_server(
-            State(s): State<MockState>,
-            Path(name): Path<String>,
-        ) -> StatusCode {
-            let key = if name == "slip" {
-                "__server__".to_string()
-            } else {
-                format!("srv:{name}")
-            };
-            if s.lock().await.remove(&key).is_some() {
-                StatusCode::OK
-            } else {
-                StatusCode::NOT_FOUND
-            }
-        }
-
-        async fn mock_create_server(
-            State(s): State<MockState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let mut map = s.lock().await;
-            map.insert("__server__".to_string(), body);
-            StatusCode::OK
-        }
-
-        async fn mock_add_route(
-            State(s): State<MockState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let id = body
-                .get("@id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("__unknown__")
-                .to_string();
-            let mut map = s.lock().await;
-            map.insert(id, body);
-            StatusCode::OK
-        }
-
-        async fn mock_patch_route(
-            State(s): State<MockState>,
-            Path(id): Path<String>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let mut map = s.lock().await;
-            if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(id.clone()) {
-                e.insert(body);
-                return StatusCode::OK;
-            }
-            if let Some(srv) = map.get_mut(&format!("srv:{id}")) {
-                srv["routes"] = serde_json::json!([body]);
-                return StatusCode::OK;
-            }
-            // Element-scoped PATCH on TLS policies by @id.
-            if let Some(policies) = map.get_mut("__tls_policies__")
-                && let Some(arr) = policies.as_array_mut()
-            {
-                for p in arr.iter_mut() {
-                    if p.get("@id").and_then(|v| v.as_str()) == Some(&id) {
-                        *p = body;
-                        return StatusCode::OK;
-                    }
-                }
-            }
-            StatusCode::NOT_FOUND
-        }
-
-        async fn mock_delete_route(
-            State(s): State<MockState>,
-            Path(id): Path<String>,
-        ) -> StatusCode {
-            let mut map = s.lock().await;
-            if map.remove(&id).is_some() {
-                return StatusCode::OK;
-            }
-            // Element-scoped DELETE on TLS policies by @id.
-            if let Some(policies) = map.get_mut("__tls_policies__")
-                && let Some(arr) = policies.as_array_mut()
-            {
-                let before = arr.len();
-                arr.retain(|p| p.get("@id").and_then(|v| v.as_str()) != Some(&id));
-                if arr.len() < before {
-                    return StatusCode::OK;
-                }
-            }
-            StatusCode::NOT_FOUND
-        }
-
-        async fn mock_get_route(
-            State(s): State<MockState>,
-            Path(id): Path<String>,
-        ) -> (StatusCode, axum::Json<serde_json::Value>) {
-            let map = s.lock().await;
-            if let Some(route) = map.get(&id) {
-                (StatusCode::OK, axum::Json(route.clone()))
-            } else {
-                (StatusCode::NOT_FOUND, axum::Json(serde_json::json!(null)))
-            }
-        }
-
-        async fn mock_get_tls_policies(
-            State(s): State<MockState>,
-        ) -> (StatusCode, axum::Json<serde_json::Value>) {
-            let map = s.lock().await;
-            if let Some(policies) = map.get("__tls_policies__") {
-                (StatusCode::OK, axum::Json(policies.clone()))
-            } else {
-                // Real Caddy wraps the missing-intermediate traversal error
-                // as HTTP 400 (not 404). The production code treats any
-                // non-success GET as "absent → empty".
-                (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!(null)))
-            }
-        }
-
-        async fn mock_add_tls_policy(
-            State(s): State<MockState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let mut map = s.lock().await;
-            // Real Caddy does NOT auto-create intermediate map keys for
-            // POST. If the `policies` key is absent (no PUT created it
-            // first), POST into the missing intermediate returns 500.
-            if !map.contains_key("__tls_policies__") {
-                return StatusCode::INTERNAL_SERVER_ERROR;
-            }
-            let policies = map
-                .entry("__tls_policies__".to_string())
-                .or_insert(serde_json::json!([]));
-            if let Some(arr) = policies.as_array_mut() {
-                arr.push(body);
-            }
-            StatusCode::OK
-        }
-
-        /// Create-only PUT on the policies array (409 if exists).
-        async fn mock_put_tls_policies(
-            State(s): State<MockState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let mut map = s.lock().await;
-            if map.contains_key("__tls_policies__") {
-                StatusCode::CONFLICT
-            } else {
-                map.insert("__tls_policies__".to_string(), body);
-                StatusCode::OK
-            }
-        }
-
-        /// Faithful `POST /config/apps/tls/automation`, replaces the
-        /// `policies` sub-key (the v0.1.0 destructive primitive).
-        async fn mock_post_tls_automation(
-            State(s): State<MockState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let mut map = s.lock().await;
-            if let Some(policies) = body.get("policies") {
-                map.insert("__tls_policies__".to_string(), policies.clone());
-            }
-            StatusCode::OK
-        }
-
-        let state: MockState = Arc::new(Mutex::new(HashMap::new()));
-        let app = Router::new()
-            .route("/config/", get(mock_get_config))
-            .route("/load", post(mock_load_config))
-            .route(
-                "/config/apps/http/servers/slip",
-                get(mock_get_server).post(mock_create_server),
-            )
-            .route(
-                "/config/apps/http/servers/{name}",
-                get(mock_get_named_server)
-                    .put(mock_upsert_named_server)
-                    .patch(mock_upsert_named_server)
-                    .delete(mock_delete_named_server),
-            )
-            .route(
-                "/config/apps/http/servers/slip/routes",
-                post(mock_add_route),
-            )
-            .route(
-                "/id/{id}",
-                get(mock_get_route)
-                    .patch(mock_patch_route)
-                    .delete(mock_delete_route),
-            )
-            .route(
-                "/config/apps/tls/automation/policies",
-                get(mock_get_tls_policies)
-                    .post(mock_add_tls_policy)
-                    .put(mock_put_tls_policies),
-            )
-            .route(
-                "/config/apps/tls/automation",
-                post(mock_post_tls_automation),
-            )
-            .with_state(state.clone());
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    async fn start_mock_caddy_flaky(fail_count: u32) -> (u16, MockState) {
+        let (port, state) = start_mock_caddy().await;
+        state.lock().await.insert(
+            "__server__".into(),
+            serde_json::json!({"listen":[":443"], "routes":[]}),
+        );
+        state
+            .lock()
+            .await
+            .insert("__fail_writes__".into(), serde_json::json!(fail_count));
         (port, state)
-    }
-
-    /// Mock Caddy where `POST .../slip/routes` (the fallback path when PATCH
-    /// 404s) fails for a configurable number of calls, then succeeds.
-    async fn start_mock_caddy_flaky(fail_count: u32) -> (u16, MockState, Arc<AtomicU32>) {
-        use axum::{
-            Router,
-            extract::{Path, State},
-            http::StatusCode,
-            routing::{get, patch, post},
-        };
-
-        /// Combined state: (route map, fail_count, call_count)
-        type FlakyState = (MockState, u32, Arc<AtomicU32>);
-
-        async fn mock_get_server(State((s, _, _)): State<FlakyState>) -> StatusCode {
-            let map = s.lock().await;
-            if map.contains_key("__server__") {
-                StatusCode::OK
-            } else {
-                StatusCode::NOT_FOUND
-            }
-        }
-
-        async fn mock_get_config(
-            State((s, _, _)): State<FlakyState>,
-        ) -> (StatusCode, axum::Json<serde_json::Value>) {
-            let map = s.lock().await;
-            if let Some(server) = map.get("__server__") {
-                (
-                    StatusCode::OK,
-                    axum::Json(serde_json::json!({
-                        "apps": {"http": {"servers": {"slip": server}}}
-                    })),
-                )
-            } else {
-                (
-                    StatusCode::OK,
-                    axum::Json(serde_json::json!({"admin": {"listen": "localhost:2019"}})),
-                )
-            }
-        }
-
-        async fn mock_load_config(
-            State((s, _, _)): State<FlakyState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            if let Some(server) = body.pointer("/apps/http/servers/slip") {
-                s.lock()
-                    .await
-                    .insert("__server__".to_string(), server.clone());
-            }
-            StatusCode::OK
-        }
-
-        async fn mock_create_server(
-            State((s, _, _)): State<FlakyState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let mut map = s.lock().await;
-            map.insert("__server__".to_string(), body);
-            StatusCode::OK
-        }
-
-        // Flaky add: fails (502) for the first `fail_count` calls, then 200.
-        async fn mock_add_route_flaky(
-            State((s, fail_count, call_count)): State<FlakyState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let n = call_count.fetch_add(1, Ordering::SeqCst);
-            if n < fail_count {
-                return StatusCode::BAD_GATEWAY;
-            }
-            let id = body
-                .get("@id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("__unknown__")
-                .to_string();
-            let mut map = s.lock().await;
-            map.insert(id, body);
-            StatusCode::OK
-        }
-
-        async fn mock_patch_route(
-            State((s, _, _)): State<FlakyState>,
-            Path(id): Path<String>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let mut map = s.lock().await;
-            if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(id) {
-                e.insert(body);
-                StatusCode::OK
-            } else {
-                StatusCode::NOT_FOUND
-            }
-        }
-
-        async fn mock_delete_route(
-            State((s, _, _)): State<FlakyState>,
-            Path(id): Path<String>,
-        ) -> StatusCode {
-            let mut map = s.lock().await;
-            if map.remove(&id).is_some() {
-                StatusCode::OK
-            } else {
-                StatusCode::NOT_FOUND
-            }
-        }
-
-        let state: MockState = Arc::new(Mutex::new(HashMap::new()));
-        let call_count = Arc::new(AtomicU32::new(0));
-        let app = Router::new()
-            .route("/config/", get(mock_get_config))
-            .route("/load", post(mock_load_config))
-            .route(
-                "/config/apps/http/servers/slip",
-                get(mock_get_server).post(mock_create_server),
-            )
-            .route(
-                "/config/apps/http/servers/slip/routes",
-                post(mock_add_route_flaky),
-            )
-            .route(
-                "/id/{id}",
-                patch(mock_patch_route).delete(mock_delete_route),
-            )
-            .with_state((state.clone(), fail_count, call_count.clone()));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (port, state, call_count)
     }
 
     // ── Tests ────────────────────────────────────────────────────────────────
@@ -1116,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_continues_on_partial_failure() {
         // Use the flaky mock with a high fail_count so routes always fail.
-        let (port, _state, _calls) = start_mock_caddy_flaky(1000).await;
+        let (port, _state) = start_mock_caddy_flaky(1000).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let caddy = CaddyClient::new(format!("http://127.0.0.1:{port}"));
@@ -1154,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_retries_then_succeeds() {
         // Fail the first 2 attempts, then succeed on the 3rd.
-        let (port, state, calls) = start_mock_caddy_flaky(2).await;
+        let (port, state) = start_mock_caddy_flaky(2).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let caddy = CaddyClient::new(format!("http://127.0.0.1:{port}"));
@@ -1184,7 +726,7 @@ mod tests {
         assert!(map.contains_key("slip-test-app-0"));
 
         // The flaky handler was called 3 times (2 failures + 1 success).
-        assert!(calls.load(Ordering::SeqCst) >= 3);
+        assert_eq!(map["__request_log__"].as_array().unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -1316,7 +858,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_app_routes_logs_app_and_route_id_on_failure() {
         // The summary's RouteFailure must carry app + route_id.
-        let (port, _state, _calls) = start_mock_caddy_flaky(1000).await;
+        let (port, _state) = start_mock_caddy_flaky(1000).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let caddy = CaddyClient::new(format!("http://127.0.0.1:{port}"));
@@ -1615,6 +1157,35 @@ mod tests {
         assert_eq!(
             map["srv:slip-listen-loopapp-1"]["listen"],
             serde_json::json!(["[::1]:14890"])
+        );
+        drop(map);
+
+        let mut ctx = ctx;
+        ctx.app_states
+            .get_mut("loopapp")
+            .unwrap()
+            .current_routes
+            .swap(0, 1);
+        mock_state
+            .lock()
+            .await
+            .insert("__fail_writes__".into(), serde_json::json!(1));
+        let once = ExponentialBuilder::default().with_max_times(0);
+        let failed = reconcile_tick(&ctx, &once).await;
+        assert_eq!(failed.routes_failed, 2);
+        assert_eq!(failed.failures[0].route_id, "slip_listener_loopapp_0");
+        assert_eq!(failed.failures[1].route_id, "slip_listener_loopapp_1");
+        assert_eq!(
+            mock_state.lock().await["srv:slip-listen-loopapp-0"]["listen"][0],
+            "127.0.0.1:14889"
+        );
+        let retried = reconcile_tick(&ctx, &once).await;
+        assert_eq!(retried.routes_ok, 2);
+        let map = mock_state.lock().await;
+        assert_eq!(map["srv:slip-listen-loopapp-0"]["listen"][0], "[::1]:14890");
+        assert_eq!(
+            map["srv:slip-listen-loopapp-1"]["listen"][0],
+            "127.0.0.1:14889"
         );
     }
 }
