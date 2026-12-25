@@ -990,10 +990,6 @@ pub(crate) async fn execute_preview_deploy_inner(
 
         (None, host_port, Some(pod_name), Some(manifest_path))
     } else {
-        // ── CONTAINER DEPLOY ─────────────────────────────────────────────────
-        // Preview containers are ephemeral (TTL-managed), so they stay on `no`
-        // restart policy rather than `unless-stopped` while still inheriting
-        // `[security]`, `[resources].pids_limit`, and `[app].command`.
         let (container_id, host_port) = match runtime
             .create_and_start(ContainerStartOptions {
                 app_name: &preview_app_name,
@@ -2578,7 +2574,6 @@ enabled = {enabled}
         let health = MockHealth::passing();
         let preview_states = Arc::new(DashMap::new());
 
-        // Build shared state with server-level preview domain configured.
         let mut config = test_slip_config(tmp.path().to_path_buf());
         config.preview = Some(ServerPreviewConfig {
             domain: "preview.example.com".to_string(),
@@ -2596,13 +2591,12 @@ enabled = {enabled}
             registries: Vec::new(),
             secrets_store: None,
         };
-        let ctx = test_preview_ctx(); // preview_id = "pr-42"
+        let ctx = test_preview_ctx();
 
         let result = execute_preview_deploy_inner(shared, &docker, &caddy, &health, ctx).await;
 
         assert!(result.is_ok(), "deploy should succeed: {result:?}");
 
-        // State domain should be resolved correctly.
         let state = preview_states.get("testapp:pr-42").unwrap();
         assert_eq!(
             state.domain.as_deref(),
@@ -2610,11 +2604,9 @@ enabled = {enabled}
             "domain should be pr-42.preview.example.com"
         );
 
-        // Caddy route should have been set.
         assert_eq!(caddy.set_route_count.load(Ordering::SeqCst), 1);
     }
 
-    /// App-level domain override is used when set.
     #[tokio::test]
     async fn test_deploy_uses_app_level_domain_override() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2661,7 +2653,6 @@ enabled = {enabled}
         );
     }
 
-    /// No preview domain configured → deploy fails with DeployError.
     #[tokio::test]
     async fn test_deploy_fails_when_no_preview_domain_configured() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2671,9 +2662,8 @@ enabled = {enabled}
         let health = MockHealth::passing();
         let preview_states = Arc::new(DashMap::new());
 
-        // Explicitly build shared state with NO preview config on server or app.
         let mut config = test_slip_config(tmp.path().to_path_buf());
-        config.preview = None; // override the default preview config
+        config.preview = None;
         let shared = PreviewSharedState {
             config,
             app_config: test_app_config(),
@@ -2692,7 +2682,6 @@ enabled = {enabled}
             err.contains("domain") || err.contains("not configured"),
             "error should mention domain configuration: {err}"
         );
-        // Caddy should not have been called.
         assert_eq!(caddy.set_route_count.load(Ordering::SeqCst), 0);
     }
 
@@ -2707,7 +2696,6 @@ enabled = {enabled}
         let remove_count = caddy.remove_count();
         let preview_states: DashMap<String, PreviewState> = DashMap::new();
 
-        // Insert a running preview.
         preview_states.insert(
             "testapp:pr-42".to_string(),
             PreviewState {
@@ -2739,14 +2727,12 @@ enabled = {enabled}
 
         assert!(result.is_ok(), "teardown should succeed: {result:?}");
 
-        // remove_route should have been called exactly once.
         assert_eq!(
             remove_count.load(Ordering::SeqCst),
             1,
             "remove_route should be called once"
         );
 
-        // State should be cleared.
         assert!(preview_states.get("testapp:pr-42").is_none());
     }
 

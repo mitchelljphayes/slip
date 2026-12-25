@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Container restarts (#74, Brandon Cook).** Newly created app containers
-  use the `unless-stopped` restart policy. Preview containers use `no`.
+  use the `unless-stopped` restart policy. Preview containers use `no`
+  because Slip manages their expiry.
 
 ### Fixed
 
