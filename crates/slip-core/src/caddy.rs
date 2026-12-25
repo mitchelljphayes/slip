@@ -911,47 +911,56 @@ impl CaddyClient {
     /// Each route gets a unique `@id = "slip-{app_name}-{index}"`.
     pub async fn set_routes(&self, app_name: &str, routes: &[Route]) -> Result<(), CaddyError> {
         for (i, route) in routes.iter().enumerate() {
-            let route_id = format!("slip-{app_name}-{i}");
-            let route_body = json!({
-                "@id": route_id,
-                "match": [{"host": [route.hostname]}],
-                "handle": [{
-                    "handler": "subroute",
-                    "routes": [{
-                        "handle": [{
-                            "handler": "reverse_proxy",
-                            "upstreams": [{"dial": format!("localhost:{}", route.port)}]
-                        }]
-                    }]
-                }],
-                "terminal": true
-            });
-
-            // Try to update an existing route via @id.
-            let patch_url = format!("{}/id/{route_id}", self.base_url);
-            let patch_resp = self
-                .client
-                .patch(&patch_url)
-                .json(&route_body)
-                .send()
-                .await?;
-            if patch_resp.status().is_success() {
-                continue;
-            }
-
-            // Route didn't exist, append it.
-            let post_url = format!("{}/config/apps/http/servers/slip/routes", self.base_url);
-            let post_resp = self.client.post(&post_url).json(&route_body).send().await?;
-            if post_resp.status().is_success() {
-                continue;
-            }
-            let status = post_resp.status();
-            let text = post_resp.text().await.unwrap_or_default();
-            return Err(CaddyError::RouteUpdateFailed(format!(
-                "POST {post_url} returned {status}: {text}"
-            )));
+            self.set_route_at(app_name, i, route).await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn set_route_at(
+        &self,
+        app_name: &str,
+        i: usize,
+        route: &Route,
+    ) -> Result<(), CaddyError> {
+        let route_id = format!("slip-{app_name}-{i}");
+        let route_body = json!({
+            "@id": route_id,
+            "match": [{"host": [route.hostname]}],
+            "handle": [{
+                "handler": "subroute",
+                "routes": [{
+                    "handle": [{
+                        "handler": "reverse_proxy",
+                        "upstreams": [{"dial": format!("localhost:{}", route.port)}]
+                    }]
+                }]
+            }],
+            "terminal": true
+        });
+
+        // Try to update an existing route via @id.
+        let patch_url = format!("{}/id/{route_id}", self.base_url);
+        let patch_resp = self
+            .client
+            .patch(&patch_url)
+            .json(&route_body)
+            .send()
+            .await?;
+        if patch_resp.status().is_success() {
+            return Ok(());
+        }
+
+        // Route didn't exist, append it.
+        let post_url = format!("{}/config/apps/http/servers/slip/routes", self.base_url);
+        let post_resp = self.client.post(&post_url).json(&route_body).send().await?;
+        if post_resp.status().is_success() {
+            return Ok(());
+        }
+        let status = post_resp.status();
+        let text = post_resp.text().await.unwrap_or_default();
+        Err(CaddyError::RouteUpdateFailed(format!(
+            "POST {post_url} returned {status}: {text}"
+        )))
     }
 
     /// Remove the reverse-proxy route for an app.
@@ -989,14 +998,17 @@ impl CaddyClient {
 
     /// Reconcile all routes from a slice of `RouteInfo`.
     ///
-    /// Calls `set_routes` for every entry. Returns the first error encountered.
+    /// Preserve each app's route order, even for interleaved applications.
     pub async fn reconcile(&self, routes: &[RouteInfo]) -> Result<(), CaddyError> {
+        let mut slots = std::collections::HashMap::new();
         for route in routes {
-            let r = vec![Route {
+            let slot = slots.entry(&route.app_name).or_insert(0);
+            let r = Route {
                 hostname: route.domain.clone(),
                 port: route.port,
-            }];
-            self.set_routes(&route.app_name, &r).await?;
+            };
+            self.set_route_at(&route.app_name, *slot, &r).await?;
+            *slot += 1;
         }
         Ok(())
     }
@@ -1987,17 +1999,17 @@ mod tests {
         let client = CaddyClient::new(format!("http://127.0.0.1:{port}"));
 
         client
-            .set_route("walden-api", "walden-api.example.com", 8080)
+            .set_route("demo-api", "demo-api.example.com", 8080)
             .await
             .expect("set_route should succeed");
 
         let map = state.lock().await;
         assert!(
-            map.contains_key("slip-walden-api-0"),
+            map.contains_key("slip-demo-api-0"),
             "route should have been stored"
         );
         assert_eq!(
-            map["slip-walden-api-0"]["@id"], "slip-walden-api-0",
+            map["slip-demo-api-0"]["@id"], "slip-demo-api-0",
             "@id field should match"
         );
     }
@@ -3060,7 +3072,7 @@ mod tests {
     /// A foreign Tailscale `get_certificate` policy (no `@id`).
     fn foreign_tailscale_policy() -> Value {
         json!({
-            "subjects": ["arrakeen.abyssinian-lime.ts.net"],
+            "subjects": ["node.tailnet.ts.net"],
             "get_certificate": [{"via": "tailscale"}]
         })
     }
@@ -3670,7 +3682,7 @@ mod tests {
         let client = CaddyClient::new(format!("http://127.0.0.1:{port}"));
         client.bootstrap().await.expect("bootstrap should succeed");
 
-        let deploy_domain = "arrakeen.abyssinian-lime.ts.net";
+        let deploy_domain = "node.tailnet.ts.net";
         client
             .bootstrap_deploy(
                 Some(deploy_domain),
@@ -3704,7 +3716,7 @@ mod tests {
         assert_eq!(policies.len(), 1, "no duplicate Tailscale policy");
         assert_eq!(
             policies[0]["@id"].as_str(),
-            Some("slip-tls-arrakeen.abyssinian-lime.ts.net"),
+            Some("slip-tls-node.tailnet.ts.net"),
             "Tailscale policy carries its stable @id"
         );
         assert_eq!(
@@ -3908,10 +3920,7 @@ mod tests {
 
     #[test]
     fn classify_host_tls_test_tld_is_non_public() {
-        assert_eq!(
-            classify_host_tls("arrakeen.test"),
-            TlsClassification::NonPublic
-        );
+        assert_eq!(classify_host_tls("node.test"), TlsClassification::NonPublic);
     }
 
     #[test]
@@ -3963,7 +3972,7 @@ mod tests {
     #[test]
     fn resolve_route_tls_non_public_absent_applies_internal() {
         assert_eq!(
-            resolve_route_tls("arrakeen.test", None),
+            resolve_route_tls("node.test", None),
             RouteTlsDecision::Apply(TlsStrategy::Internal)
         );
     }
@@ -3979,7 +3988,7 @@ mod tests {
     #[test]
     fn resolve_route_tls_explicit_wins_over_classification() {
         assert_eq!(
-            resolve_route_tls("arrakeen.test", Some(TlsStrategy::Acme)),
+            resolve_route_tls("node.test", Some(TlsStrategy::Acme)),
             RouteTlsDecision::Apply(TlsStrategy::Acme)
         );
     }

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-25
+
+- Keep the replacement running if the deploy deadline passes while draining
+  the previous container. Clean up failed candidates, including pods, and
+  attempt rollback if a recreate deployment times out.
+- Give cleanup its own timeout of at least 30 seconds. Report deployment
+  completion only after the previous workload's drain period ends.
+- Track the serving deployment separately from the latest failed attempt and
+  save the restored container and routes after a successful rollback.
+- Verify the current deployment before restoring its routes. With
+  `slipd --recover-stopped`, also try to restart previously active, owned
+  application containers and workers at daemon startup. See
+  [startup recovery](docs/getting-started.md#startup-recovery) before enabling it.
+- Replace deployment state files atomically and preserve the last applied
+  configuration when updating a deployment.
+- Restore each hostname to its own Caddy route slot during startup and
+  periodic reconciliation. Previously the last hostname could replace the first.
+- Preserve existing directory ownership when rerunning the installer, including
+  managed PostgreSQL data and application volumes.
+- Add the `pre_swap` one-shot deploy hook. It runs before starting the replacement
+  and is skipped on rollback. Use backwards-compatible migrations: switching
+  back to a previous image does not undo the hook's effects.
+
+Upgrading from 0.1.x? Follow the 0.2.0 database backup and migration notes below
+before starting the new daemon.
+
 ## [0.2.0] - 2026-12-07
 
 Slip can now run managed PostgreSQL 18.4 and provision isolated databases
@@ -172,7 +198,7 @@ a fresh install of 0.1.0 has nothing to migrate.
   `docs/registry-runbook.md`.
 - **`slipd --check` warn-mode + `--env-file` (SLIP-105)** — `--check` now
   warns (exit 0) on unresolved `${ENV}` instead of hard-failing (exit 1),
-  matching the `resolve_env_vars_warn` doc comment and field report §3.10.
+  matching the `resolve_env_vars_warn` doc comment.
   New `--env-file <path>` parses a systemd `KEY=value` EnvironmentFile and
   pre-populates the process env before resolving config placeholders, so
   `--check --env-file /etc/slip/slip.env` fully resolves and exits 0 clean.

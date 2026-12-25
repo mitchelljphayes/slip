@@ -202,6 +202,46 @@ async fn set_and_remove_routes_on_real_caddy() {
     );
 }
 
+#[tokio::test]
+#[ignore]
+async fn reconcile_restores_both_hostnames_on_real_caddy() {
+    let guard = start_caddy();
+    let client = CaddyClient::new(guard.base_url.clone());
+    client.bootstrap().await.unwrap();
+    let mut app = AppRuntimeState {
+        status: AppStatus::Running,
+        ..Default::default()
+    };
+    let hosts = ["web.example.com", "api.example.com"];
+    for hostname in hosts {
+        app.current_routes.push(slip_core::deploy::RouteState {
+            hostname: hostname.into(),
+            port: 8080,
+        });
+    }
+    let states = HashMap::from([("multi".to_string(), app)]);
+    let summary = slip_core::reconcile::reconcile_app_routes(
+        &client,
+        &states,
+        &HashMap::new(),
+        &default_backoff(),
+    )
+    .await;
+    assert_eq!(summary.routes_ok, 2);
+    for (index, host) in hosts.iter().enumerate() {
+        let url = format!("{}/id/slip-multi-{index}", guard.base_url);
+        let route: serde_json::Value = reqwest::get(url)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(route["match"][0]["host"][0], *host);
+    }
+}
+
 // ── Chaos: reconcile self-heals after a Caddy restart ────────────────────────
 
 /// Helper to build a minimal single-route AppConfig.
@@ -423,7 +463,7 @@ fn foreign_acme_http01_policy() -> serde_json::Value {
 /// A foreign Tailscale `get_certificate` policy (no `@id`).
 fn foreign_tailscale_policy() -> serde_json::Value {
     serde_json::json!({
-        "subjects": ["arrakeen.abyssinian-lime.ts.net"],
+        "subjects": ["node.tailnet.ts.net"],
         "get_certificate": [{"via": "tailscale"}]
     })
 }
@@ -588,7 +628,7 @@ async fn tls_deploy_tailscale_policy_remains_present_on_real_caddy() {
 
     // Startup with deploy = Tailscale.
     client.bootstrap().await.expect("bootstrap should succeed");
-    let deploy_host = "arrakeen.abyssinian-lime.ts.net";
+    let deploy_host = "node.tailnet.ts.net";
     client
         .bootstrap_deploy(
             Some(deploy_host),

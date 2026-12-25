@@ -281,8 +281,8 @@ mod tests {
 
     #[test]
     fn parse_self_hostname_extracts() {
-        let json = r#"{"Self": {"HostName": "arrakeen"}, "Other": 1}"#;
-        assert_eq!(parse_self_hostname(json).as_deref(), Some("arrakeen"));
+        let json = r#"{"Self": {"HostName": "node"}, "Other": 1}"#;
+        assert_eq!(parse_self_hostname(json).as_deref(), Some("node"));
     }
 
     #[test]

@@ -240,8 +240,8 @@ The repo declares `kind = "pod"` with a `pod.yaml` manifest. slip renders it and
 
 ```toml
 [app]
-name = "statstream"
-image = "ghcr.io/you/statstream-api"
+name = "analytics"
+image = "ghcr.io/you/analytics-api"
 
 [health]
 path = "/health"
@@ -250,7 +250,7 @@ path = "/health"
 strategy = "recreate"
 
 [[routing.routes]]
-hostname = "statstream.example.com"
+hostname = "analytics.example.com"
 container = "api"
 
 [[routing.routes]]
@@ -258,7 +258,7 @@ hostname = "dagster.example.com"
 container = "dagster-webserver"
 
 [[volumes]]
-host_path = "/var/lib/slip/volumes/statstream/dagster-home"
+host_path = "/var/lib/slip/volumes/analytics/dagster-home"
 mount_path = "/opt/dagster/dagster_home"
 ```
 

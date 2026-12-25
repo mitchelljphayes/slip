@@ -1,6 +1,6 @@
 # Getting slip Running on a VPS
 
-This guide walks through setting up slip on a Linux VPS (e.g. Arakeen) to deploy your first app.
+This guide walks through setting up Slip on a Linux VPS to deploy your first app.
 
 > **Note:** This guide sets the server up by hand, which is the explicit path.
 > `slip server init` performs steps 2 through 5 in one command, and `slip init`
@@ -86,10 +86,30 @@ sudo mkdir -p /var/lib/slip/state
 sudo mkdir -p /var/lib/slip/secrets
 sudo mkdir -p /var/lib/slip/volumes
 
-# Set ownership
-sudo chown -R slip:slip /var/lib/slip
-sudo chown -R slip:slip /etc/slip
+# Fresh installs only. Never change ownership recursively: managed services
+# and application volumes have their own owners.
+sudo chown slip:slip /etc/slip /etc/slip/apps /var/lib/slip \
+  /var/lib/slip/state /var/lib/slip/secrets /var/lib/slip/volumes
+sudo chmod 0700 /var/lib/slip/secrets
 ```
+
+### Startup recovery
+
+By default, `slipd` checks the saved deployment against the runtime on startup
+without starting stopped applications. It skips routes it cannot verify. This
+does not remove routes an external Caddy instance may already have loaded.
+
+To opt in, append `--recover-stopped` to the daemon's existing startup command.
+The flag applies on **every daemon start**, not just a host reboot. A manual
+stop of the current application container is not a persistent maintenance
+override: disable the flag before stopping an app for maintenance.
+
+Recovery uses existing containers, not image pulls or replacement deployments.
+It does not restart pods, previews, or external dependencies. Start databases
+and storage before the daemon, and keep any existing dependency startup units
+until you've tested a reboot. Check `slip status` and verify application
+readiness before directing traffic to the host. A running process alone
+doesn't establish that the application is ready.
 
 ## 3. Write the main config
 
@@ -143,7 +163,7 @@ name = "my-app"
 image = "ghcr.io/youruser/my-app"
 
 [routing]
-domain = "myapp.yourdomain.com"
+domain = "myapp.example.com"
 port = 8080
 
 [health]
@@ -191,13 +211,13 @@ read_only = false
 EOF
 ```
 
-### Pod app (multi-container, e.g. stat-stream)
+### Pod app (multi-container, e.g. analytics)
 
 ```bash
-sudo tee /etc/slip/apps/statstream.toml > /dev/null << 'EOF'
+sudo tee /etc/slip/apps/analytics.toml > /dev/null << 'EOF'
 [app]
-name = "statstream"
-image = "ghcr.io/youruser/statstream-api"
+name = "analytics"
+image = "ghcr.io/youruser/analytics-api"
 
 # The repo's slip.toml (baked into the image) declares kind = "pod"
 # and points to the pod manifest (pod.yaml).
@@ -209,19 +229,19 @@ path = "/health"
 strategy = "recreate"
 
 [[routing.routes]]
-hostname = "statstream.yourdomain.com"
+hostname = "analytics.example.com"
 container = "api"
 
 [[routing.routes]]
-hostname = "dagster.yourdomain.com"
+hostname = "dagster.example.com"
 container = "dagster-webserver"
 
 [[volumes]]
-host_path = "/var/lib/slip/volumes/statstream/dagster-home"
+host_path = "/var/lib/slip/volumes/analytics/dagster-home"
 mount_path = "/opt/dagster/dagster_home"
 
 [[volumes]]
-host_path = "/var/lib/slip/volumes/statstream/catalog"
+host_path = "/var/lib/slip/volumes/analytics/catalog"
 mount_path = "/app/catalog"
 EOF
 ```
@@ -237,7 +257,7 @@ and it registers the Caddy route and the TLS policy itself on startup.
 acme_email = "you@example.com"
 
 [deploy]
-domain = "deploy.yourdomain.com"
+domain = "deploy.example.com"
 # tls = "acme"   # the default; see the table below
 ```
 
@@ -245,7 +265,7 @@ That is the whole step. No `curl` calls against the admin API, and nothing to
 re-apply after a Caddy restart — slipd reconciles the route on every boot.
 
 > **Do not add the webhook to your Caddyfile.** slipd creates a Caddy server
-> named `slip` on `:443`. A Caddyfile site block (`deploy.yourdomain.com { … }`)
+> named `slip` on `:443`. A Caddyfile site block (`deploy.example.com { … }`)
 > adapts into a *separate* server on the same port, and Caddy ≥ 2.11 rejects
 > the second one: `listener address repeated: tcp/:443 (already claimed by
 > server 'slip')`. slipd's bootstrap then fails and the daemon crash-loops
@@ -291,7 +311,7 @@ routes. To confirm the certificate is one CI can verify, check it from a
 machine that is not this host and not on your tailnet:
 
 ```bash
-curl -sS -o /dev/null -w '%{http_code}\n' https://deploy.yourdomain.com/v1/deploy
+curl -sS -o /dev/null -w '%{http_code}\n' https://deploy.example.com/v1/deploy
 ```
 
 A TLS error here means CI will fail the same way. `slip doctor` also flags the
@@ -325,10 +345,9 @@ order (see `crates/slip-core/src/api.rs:1020`):
 2. **Global `[auth].secret`** from `slip.toml` — fallback if no per-app secret.
 
 > **`slip secrets set <app> SLIP_SECRET=…` does NOT affect webhook auth.**
-> That command writes to the *env-injection* store. The value is injected into
-> the container as an environment variable named `SLIP_SECRET` — it has nothing
-> to do with HMAC signature verification. This is the root cause of the 401
-> errors documented in [field-report-poi-australia.md §3.1](field-report-poi-australia.md).
+> This command sets the `SLIP_SECRET` environment variable inside the container.
+> If you sign the webhook using a value that differs from the configured
+> signing secret, slip returns HTTP 401.
 
 To set a per-app webhook secret, add `secret` under `[app]` in the app's
 TOML file:
@@ -436,7 +455,7 @@ SECRET="your-hmac-secret-here"
 SIGNATURE=$(echo -n "$PAYLOAD" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/^.* //')
 
 # Send the deploy webhook
-curl -X POST https://deploy.yourdomain.com/v1/deploy \
+curl -X POST https://deploy.example.com/v1/deploy \
   -H "Content-Type: application/json" \
   -H "X-Slip-Signature: sha256=$SIGNATURE" \
   -d "$PAYLOAD"
@@ -446,14 +465,14 @@ curl -X POST https://deploy.yourdomain.com/v1/deploy \
 
 ```bash
 slip deploy my-app sha-abc123f \
-  --server https://deploy.yourdomain.com \
+  --server https://deploy.example.com \
   --secret "your-hmac-secret-here"
 ```
 
 ### Check status
 
 ```bash
-slip status --server https://deploy.yourdomain.com --secret "your-hmac-secret-here"
+slip status --server https://deploy.example.com --secret "your-hmac-secret-here"
 ```
 
 ## 10. Connecting external infrastructure

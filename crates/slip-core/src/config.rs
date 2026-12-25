@@ -2702,7 +2702,7 @@ tls = "bogus-strategy"
     #[test]
     fn is_ts_net_host_false_for_non_ts_net() {
         assert!(!is_ts_net_host("deploy.example.com"));
-        assert!(!is_ts_net_host("arrakeen.test"));
+        assert!(!is_ts_net_host("node.test"));
         assert!(!is_ts_net_host("10.0.0.1"));
     }
 

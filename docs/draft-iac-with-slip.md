@@ -9,9 +9,7 @@
 > **Traceability:** every capability cites its Linear ticket. Roadmap project:
 > [slip v1.0: Agent-Ready PaaS](https://linear.app/mitchelljphayes/project/slip-v10-agent-ready-paas-b99757b85655).
 >
-> **Related reading:** `docs/field-report-poi-australia.md`,
-> `docs/hard-edges-field-report.md` — the dogfooding reports this model is
-> designed around.
+> **Related reading:** [Onboarding field report](hard-edges-field-report.md).
 
 ---
 
@@ -32,23 +30,15 @@ the right layers in the right repos and *refusing* to version the others.
 version it in the repo that owns it. If it's a value someone could steal, it's
 a secret — reference it. If slip derived it, it's state — back it up.
 
-### Why this exact split (the war stories)
+### Why separate these layers?
 
-This model isn't theoretical — each boundary exists because an agent got burned
-dogfooding slip:
-
-- **App config in the infra repo → drift.** The poi deployment kept app config
-  in three places (app repo, infra repo, host file). The host went stale: it
-  health-checked `/` (which returns 200 with the database *down*) months after
-  the app repo moved to `/api/healthz`. Nobody noticed because nothing
-  converged. App config now lives in the app repo only and is applied on deploy
-  (SLIP-94). If you find yourself copying an app's `slip.toml` into the infra
-  repo — stop, that's the bug.
-- **Server config unversioned → hand-rolled sync scripts.** The Garage/S3
-  provisioning session ended with `caddy-manual-routes.py` + a oneshot systemd
-  unit re-applying routes after every Caddy restart, synced by hand from the
-  infra repo. The server manifest (SLIP-117) + slip's reconcile loop (SLIP-99)
-  replace that entire pattern.
+- **App config can drift.** A stale host file might still check `/` after
+  the app switches to `/api/healthz`. A static homepage can return 200 even
+  when the database is down. Apply `slip.toml` from the app repo on each
+  deploy (SLIP-94).
+- **Manual routes can disappear on restart.** A server manifest (SLIP-117)
+  and reconciliation loop (SLIP-99) let slip restore routes after Caddy
+  restarts without a separate script.
 - **Secrets in config files → they leak into git and logs.** slip keeps key
   material in a mode-600 store and never echoes values in diffs or status
   output. The manifest carries `op://` references (SLIP-118).
@@ -60,8 +50,8 @@ dogfooding slip:
 ```
 infra/
 ├── boxes/
-│   ├── arrakeen.slip.toml        # server manifest — one per box
-│   └── sietch.slip.toml
+│   ├── production.slip.toml      # server manifest — one per box
+│   └── staging.slip.toml
 ├── .github/workflows/
 │   └── slip-converge.yml         # dry-run on PR, apply on merge (see §4)
 └── docs/
@@ -71,12 +61,12 @@ infra/
 ### Anatomy of a server manifest
 
 ```toml
-# infra/boxes/arrakeen.slip.toml
+# infra/boxes/production.slip.toml
 # Converged by: slip server apply — do not hand-edit the box to match this;
 # edit this and apply.
 
 [deploy]
-domain = "deploy.mjph.dev"
+domain = "deploy.example.com"
 tls = "internal"                          # tailnet-only box → Caddy local CA
 
 [caddy]
@@ -102,7 +92,7 @@ type = "kv"
 
 [[expose]]
 service = "s3"
-host = "s3.steamtankcoffee.com.au"
+host = "s3.example.com"
 tls = "cloudflare-dns01"                  # real LE cert for a tailnet host
 dns = { proxied = false }                 # expectation, not management: doctor
                                           # fails if this gets orange-clouded
@@ -113,7 +103,7 @@ allow_methods = ["GET", "HEAD", "OPTIONS"]
 expose_headers = ["ETag", "Accept-Ranges", "Content-Range", "Content-Length", "Last-Modified"]
 
 [[routes]]                                 # escape hatch: non-slip upstreams
-host = "ducklake.steamtankcoffee.com.au"
+host = "reports.example.com"
 upstream = "127.0.0.1:8123"
 tls = "cloudflare-dns01"
 dns = { proxied = false }
@@ -123,7 +113,7 @@ dns = { proxied = false }
 What is deliberately **absent**:
 
 - No app entries. Apps register themselves via `slip apply` from their own
-  repos (SLIP-90/94). The manifest doesn't know or care that `poi` exists.
+  repos (SLIP-90/94).
 - No secret values. Every credential is an `op://` or `${ENV}` reference
   (SLIP-118).
 - No Caddy JSON, no systemd units, no container run commands. Those are slip's
@@ -132,7 +122,7 @@ What is deliberately **absent**:
 ### Never commit these
 
 - `/etc/slip/apps/*.toml` — generated caches, marked "managed by slip." Committing
-  them recreates the poi drift bug with extra steps.
+  them creates a second copy that can drift from the app repo.
 - `slip.db`, `/var/lib/slip/**` — runtime state and data volumes. Back up
   instead (see §6).
 - Anything printed exactly once by `slip server init` or `slip key` — those are
@@ -145,7 +135,7 @@ What is deliberately **absent**:
 | Command | What it does | Ticket |
 |---|---|---|
 | `slip server init` | One-shot box bootstrap: admin key, config, systemd, webhook ingress + TLS. **Emits the initial manifest** for you to commit | SLIP-97 |
-| `slip server init --from-file boxes/arrakeen.slip.toml` | Rebuild a box from the committed manifest (disaster recovery) | SLIP-97 |
+| `slip server init --from-file boxes/production.slip.toml` | Rebuild a box from the committed manifest (disaster recovery) | SLIP-97 |
 | `slip server export` | **Advisory** snapshot of live state → manifest form + an explicit "unexpressed" report for anything the schema can't represent (lossy export = distinct exit code). Day-0 adoption + drift inspection | SLIP-117 |
 | `slip server apply <file> [--dry-run]` | Validate → diff → converge via API. Dry-run exits 0/1 for CI | SLIP-117 |
 | `slip server diff <file>` | Live state vs committed manifest | SLIP-117 |
@@ -161,10 +151,10 @@ against `--json`, not human output (SLIP-86).
 
 ## 4. Workflows
 
-### Day 0 — adopt an existing box (arrakeen)
+### Day 0: adopt an existing box
 
 1. Upgrade slip to a version with SLIP-117's `export`.
-2. `slip server export > infra/boxes/arrakeen.slip.toml`
+2. `slip server export > infra/boxes/production.slip.toml`
 3. **Review the "unexpressed" report** — export is advisory, not authoritative.
    Anything it couldn't express (foreign admin-API routes, hand-added TLS
    policies) needs a manual decision: express it via `[[routes]]`, keep it in
@@ -172,7 +162,7 @@ against `--json`, not human output (SLIP-86).
    against intent — export captures *live state*, including any drift-caused
    bad values.
 4. Replace inline secrets with `op://` references; put the values in 1Password.
-5. Commit. Verify round-trip: `slip server apply --dry-run boxes/arrakeen.slip.toml`
+5. Commit. Verify round-trip: `slip server apply --dry-run boxes/production.slip.toml`
    → exit 0, zero changes.
 6. From then on: **edit the manifest, never the box.**
 
@@ -201,7 +191,7 @@ jobs:
           OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
         run: |
           MODE=$([ "$GITHUB_EVENT_NAME" = "push" ] && echo "" || echo "--dry-run")
-          slip server apply $MODE boxes/arrakeen.slip.toml --json
+          slip server apply $MODE boxes/production.slip.toml --json
 ```
 
 ### Continuous — drift detection
@@ -215,7 +205,7 @@ box — either revert (re-apply) or ratify (re-export + PR).
 Full rebuild = **infra repo + vault + data backup**, nothing else:
 
 1. Fresh VPS: `curl … | bash` (install.sh)
-2. `slip server init --from-file boxes/arrakeen.slip.toml`
+2. `slip server init --from-file boxes/production.slip.toml`
    (secret refs resolve from 1Password via `op`)
 3. Restore data: `/var/lib/slip/volumes` + `/var/lib/slip/services` from backup (§6)
 4. Apps redeploy themselves: re-run each app's CI (or `slip deploy` per app) —
@@ -278,13 +268,12 @@ Until the tickets land, the honest state is: server config is host files +
 imperative commands, and app config drifts if you copy it around.
 
 **Do:**
-- Keep `slip-arrakeen-notes.md` accurate — it's the manifest's ancestor
-  (refresh tracked in SLIP-116).
+- Keep a server runbook as the starting point for the manifest (SLIP-116).
 - Treat the host as source of truth for server config, and document every
   manual change in the notes with a date.
 - Maintain the **workaround-retirement checklist** (in SLIP-116): what you can
-  delete when each ticket ships —
-  `caddy-manual-routes.py`/`.service` → SLIP-87/99/110 · manual GHCR
+  delete when each ticket ships:
+  manual route restoration → SLIP-87/99/110 · manual GHCR
   package↔repo linking → SLIP-105/111 (see `docs/registry-runbook.md` for the
   `slip registry login` + `[registries.<name>]` workflow that replaces it) ·
   `--insecure` webhook curl → SLIP-87 · hand-invented HMAC secrets → SLIP-89/93.
@@ -293,11 +282,10 @@ imperative commands, and app config drifts if you copy it around.
 
 **Don't:**
 - Don't commit `/etc/slip/apps/*.toml` or app `slip.toml` copies to the infra
-  repo (the poi drift bug).
+  repo.
 - Don't build new automation that edits Caddy via the admin API directly —
   it'll fight slip's reconciler once SLIP-99 lands. If you need a route slip
-  can't express yet, add it to `caddy-manual-routes.py` (the one blessed
-  workaround) and note it in the retirement checklist.
+  can't express yet, document the workaround in the retirement checklist.
 - Don't invest in a pull-based GitOps operator — `apply` is push-based by
   design for v1.0; revisit post-1.0 if multi-box demands it.
 
@@ -325,11 +313,11 @@ Recorded here as decisions with rationale:
    admin token is already worst-case; a config-apply-only role is future
    hardening for when a second team or less-trusted contributor needs apply
    access. Ticket it when that day comes.
-5. **Schema coverage vs `caddy-manual-routes.py`: two gaps found, both closed.**
+5. **Schema coverage for manual routes: two gaps found, both closed.**
    Gap A (custom `Access-Control-Expose-Headers` for browser range-reads) and
    Gap B (scoped `Allow-Methods`) → `[expose.cors]` / `[routes.cors]` override
    blocks, presets as defaults (SLIP-110 amendment 2). SLIP-117 now carries an
-   explicit AC: the schema must express 100% of the live arrakeen route state.
+   explicit acceptance criterion: the schema must express all live routes.
 
 Plus two review outcomes that changed ticket specs:
 

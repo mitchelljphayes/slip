@@ -230,7 +230,7 @@ pub async fn reconcile_app_routes(
     backoff: &ExponentialBuilder,
 ) -> ReconcileSummary {
     // Build the flat route list, same logic as state::reconcile_routes.
-    let routes: Vec<RouteInfo> = states
+    let routes: Vec<(usize, RouteInfo)> = states
         .iter()
         .filter_map(|(app_name, state)| {
             if state.status != AppStatus::Running {
@@ -263,7 +263,7 @@ pub async fn reconcile_app_routes(
             };
             Some(route_infos)
         })
-        .flatten()
+        .flat_map(|routes| routes.into_iter().enumerate())
         .collect();
 
     let mut summary = ReconcileSummary {
@@ -278,11 +278,8 @@ pub async fn reconcile_app_routes(
 
     tracing::info!(route_count = routes.len(), "reconciling caddy routes");
 
-    for route in &routes {
-        // route_id follows the slip-{app}-{index} naming used by set_routes.
-        // Each RouteInfo maps to a single route at index 0 (multi-route apps
-        // expand to multiple RouteInfo entries, each with its own hostname).
-        let route_id = format!("slip-{}-0", route.app_name);
+    for (index, route) in &routes {
+        let route_id = format!("slip-{}-{index}", route.app_name);
 
         let _span = tracing::info_span!(
             "reconcile_route",
@@ -290,7 +287,7 @@ pub async fn reconcile_app_routes(
             route_id = %route_id,
         );
 
-        match reconcile_route_with_retry(caddy, route, backoff).await {
+        match reconcile_route_with_retry(caddy, route, *index, backoff).await {
             Ok(()) => {
                 summary.routes_ok += 1;
             }
@@ -317,18 +314,18 @@ pub async fn reconcile_app_routes(
 /// Re-apply a single route with exponential backoff retry.
 ///
 /// Uses `backon`'s `Retryable` trait on an async closure that calls
-/// `set_routes`. Returns `Err(String)` after all retries are exhausted.
+/// `set_route_at`. Returns `Err(String)` after all retries are exhausted.
 async fn reconcile_route_with_retry(
     caddy: &CaddyClient,
     route: &RouteInfo,
+    index: usize,
     backoff: &ExponentialBuilder,
 ) -> Result<(), String> {
-    let routes = vec![Route {
+    let target = Route {
         hostname: route.domain.clone(),
         port: route.port,
-    }];
-    let app_name = route.app_name.clone();
-    let result = (|| async { caddy.set_routes(&app_name, &routes).await })
+    };
+    let result = (|| async { caddy.set_route_at(&route.app_name, index, &target).await })
         .retry(*backoff)
         .await;
     match result {
@@ -909,6 +906,31 @@ mod tests {
     // ── Tests ────────────────────────────────────────────────────────────────
 
     #[tokio::test]
+    async fn reconcile_keeps_each_hostname_in_its_own_slot() {
+        let (port, state) = start_mock_caddy().await;
+        let caddy = CaddyClient::new(format!("http://127.0.0.1:{port}"));
+        caddy.bootstrap().await.unwrap();
+        let mut app = running_state(8080);
+        app.current_routes = ["web.example.com", "api.example.com"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, hostname)| crate::deploy::RouteState {
+                hostname: hostname.into(),
+                port: 8080 + index as u16,
+            })
+            .collect();
+        let states = HashMap::from([("demo".to_string(), app)]);
+        for _ in 0..2 {
+            let summary =
+                reconcile_app_routes(&caddy, &states, &HashMap::new(), &default_backoff()).await;
+            assert_eq!(summary.routes_ok, 2);
+            let map = state.lock().await;
+            assert_eq!(map["slip-demo-0"]["match"][0]["host"][0], "web.example.com");
+            assert_eq!(map["slip-demo-1"]["match"][0]["host"][0], "api.example.com");
+        }
+    }
+
+    #[tokio::test]
     async fn reconcile_reapplies_routes_after_drift() {
         let (port, state) = start_mock_caddy().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1199,7 +1221,7 @@ mod tests {
     /// A foreign Tailscale `get_certificate` policy.
     fn foreign_tailscale_policy() -> serde_json::Value {
         serde_json::json!({
-            "subjects": ["arrakeen.abyssinian-lime.ts.net"],
+            "subjects": ["node.tailnet.ts.net"],
             "get_certificate": [{"via": "tailscale"}]
         })
     }
@@ -1310,7 +1332,7 @@ mod tests {
             serde_json::json!([foreign_dns01.clone()]),
         );
 
-        let deploy_host = "arrakeen.abyssinian-lime.ts.net";
+        let deploy_host = "node.tailnet.ts.net";
         let ctx = ReconcileContext {
             caddy: caddy.clone(),
             app_states: HashMap::new(),
@@ -1336,7 +1358,7 @@ mod tests {
         assert_eq!(&after_1[0], &foreign_dns01, "foreign DNS-01 preserved");
         assert_eq!(
             after_1[1]["@id"].as_str(),
-            Some("slip-tls-arrakeen.abyssinian-lime.ts.net"),
+            Some("slip-tls-node.tailnet.ts.net"),
             "Tailscale deploy policy carries stable @id"
         );
         assert_eq!(

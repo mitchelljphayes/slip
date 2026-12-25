@@ -49,7 +49,7 @@ We already run Caddy and like it. We want something that sits between CI and Doc
 ## Architecture
 
 ```
-GitHub Actions                          VPS (arrakeen)
+GitHub Actions                          VPS
                                         ┌──────────────────────────────┐
   ┌──────────┐    HTTPS POST            │                              │
   │ CI Build │──────────────────────────►│  slipd (deploy daemon)      │
@@ -65,9 +65,9 @@ GitHub Actions                          VPS (arrakeen)
                                          │  └── reverse proxies to apps │
                                          │                              │
                                          │  Containers                  │
-                                         │  ├── walden-api:abc123       │
-                                         │  ├── walden-web:def456       │
-                                         │  └── sh-web:789ghi           │
+                                         │  ├── sample-api:abc123       │
+                                         │  ├── sample-web:def456       │
+                                         │  └── blog:789ghi             │
                                          └──────────────────────────────┘
 ```
 
@@ -112,7 +112,7 @@ A reusable workflow or simple `curl` call:
 ```yaml
 - name: Deploy
   run: |
-    PAYLOAD='{"app":"walden-api","image":"ghcr.io/mitchelljphayes/walden-api","tag":"${{ github.sha }}"}'
+    PAYLOAD='{"app":"sample-api","image":"ghcr.io/youruser/sample-api","tag":"${{ github.sha }}"}'
     SIGNATURE=$(echo -n "$PAYLOAD" | openssl dgst -sha256 -hmac "${{ secrets.SLIP_SECRET }}" | cut -d' ' -f2)
     curl -X POST https://deploy.example.com/v1/deploy \
       -H "Content-Type: application/json" \
@@ -134,8 +134,8 @@ Content-Type: application/json
 X-Slip-Signature: sha256=<hmac-sha256 of body>
 
 {
-  "app": "walden-api",
-  "image": "ghcr.io/mitchelljphayes/walden-api",
+  "app": "sample-api",
+  "image": "ghcr.io/youruser/sample-api",
   "tag": "sha-abc123f"
 }
 ```
@@ -153,7 +153,7 @@ HMAC-SHA256 signature verification, same pattern as GitHub webhook secrets:
 ```json
 {
   "deploy_id": "dep_01JQXYZ...",
-  "app": "walden-api",
+  "app": "sample-api",
   "tag": "sha-abc123f",
   "status": "accepted"
 }
@@ -177,9 +177,9 @@ Apps are registered with slipd via a config directory on the server.
 /etc/slip/
 ├── slip.toml           # daemon config
 └── apps/
-    ├── walden-api.toml
-    ├── walden-web.toml
-    └── sh-web.toml
+    ├── sample-api.toml
+    ├── sample-web.toml
+    └── blog.toml
 ```
 
 ### Daemon config
@@ -190,7 +190,7 @@ Apps are registered with slipd via a config directory on the server.
 [server]
 listen = "0.0.0.0:7890"
 # or listen on Tailscale only:
-# listen = "100.91.56.98:7890"
+# listen = "<tailscale-ip>:7890"
 
 [caddy]
 admin_api = "http://localhost:2019"
@@ -211,14 +211,14 @@ path = "/var/lib/slip"
 ### App config
 
 ```toml
-# /etc/slip/apps/walden-api.toml
+# /etc/slip/apps/sample-api.toml
 
 [app]
-name = "walden-api"
-image = "ghcr.io/mitchelljphayes/walden-api"
+name = "sample-api"
+image = "ghcr.io/youruser/sample-api"
 
 [routing]
-domain = "api.walden.sh"
+domain = "api.example.com"
 port = 3000                     # container's internal port
 
 [health]
@@ -237,7 +237,7 @@ DATABASE_URL = "${DATABASE_URL}"
 REDIS_URL = "${REDIS_URL}"
 
 [env_file]
-path = "/etc/slip/secrets/walden-api.env"   # optional, loaded at deploy time
+path = "/etc/slip/secrets/sample-api.env"   # optional, loaded at deploy time
 
 [resources]
 memory = "512m"
@@ -262,25 +262,25 @@ name = "slip"                   # docker network for all slip-managed containers
 1. **Create the app config on the server:**
 
    ```bash
-   slip apps add walden-api \
-     --image ghcr.io/mitchelljphayes/walden-api \
-     --domain api.walden.sh \
+   slip apps add sample-api \
+     --image ghcr.io/youruser/sample-api \
+     --domain api.example.com \
      --port 3000 \
      --health-path /health
    ```
 
-   This creates `/etc/slip/apps/walden-api.toml` and registers a Caddy route.
+   This creates `/etc/slip/apps/sample-api.toml` and registers a Caddy route.
 
    Or just create the TOML file directly — slipd watches the directory and picks up changes.
 
 2. **Add secrets (if needed):**
 
    ```bash
-   slip secrets set walden-api DATABASE_URL "postgres://..."
-   slip secrets set walden-api REDIS_URL "redis://..."
+   slip secrets set sample-api DATABASE_URL "postgres://..."
+   slip secrets set sample-api REDIS_URL "redis://..."
    ```
 
-   This writes to `/etc/slip/secrets/walden-api.env`.
+   This writes to `/etc/slip/secrets/sample-api.env`.
 
 3. **Add the deploy step to your CI:**
 
@@ -310,7 +310,7 @@ When slipd receives a valid deploy webhook:
 
 2. PULL
    ├── Authenticate with registry (GHCR token)
-   └── Pull image: ghcr.io/mitchelljphayes/walden-api:sha-abc123f
+   └── Pull image: ghcr.io/youruser/sample-api:sha-abc123f
 
 3. START NEW
    ├── Create container from new image
@@ -343,7 +343,7 @@ When slipd receives a valid deploy webhook:
 
 ### Rollback
 
-`slip rollback walden-api` or `POST /v1/rollback {"app": "walden-api"}`:
+`slip rollback sample-api` or `POST /v1/rollback {"app": "sample-api"}`:
 
 1. Look up `previous_tag` from app state
 2. Start a container from the previous image (already cached locally)
@@ -365,14 +365,14 @@ Caddy exposes its entire config as a JSON tree at `/config/`. You can GET, POST,
 
 ### What slip does
 
-When deploying `walden-api` to `api.walden.sh` with the new container listening on host port `49152`:
+When deploying `sample-api` to `api.example.com` with the new container listening on host port `49152`:
 
 ```http
 POST http://localhost:2019/config/apps/http/servers/slip/routes
 Content-Type: application/json
 
 {
-  "match": [{"host": ["api.walden.sh"]}],
+  "match": [{"host": ["api.example.com"]}],
   "handle": [{
     "handler": "subroute",
     "routes": [{
@@ -409,11 +409,11 @@ Content-Type: application/json
 }
 ```
 
-Existing Caddy config (like our sietch Caddyfile) is untouched — Caddy supports multiple server blocks. The `slip` server handles all slip-managed domains. Any manually-configured domains stay in the Caddyfile-managed server.
+The `slip` server handles all slip-managed domains. Manually configured domains stay in the Caddyfile-managed server. Each server needs a distinct listener.
 
 ### TLS
 
-Caddy handles TLS automatically. When slip adds a route with `"host": ["api.walden.sh"]`, Caddy will automatically obtain a Let's Encrypt certificate for that domain using HTTP-01 challenge.
+Caddy handles TLS automatically. When slip adds a route with `"host": ["api.example.com"]`, Caddy will automatically obtain a Let's Encrypt certificate for that domain using HTTP-01 challenge.
 
 #### Wildcard certificates for preview deployments
 
@@ -456,9 +456,9 @@ Secrets are stored **on the server only**. CI never sees them.
 
 ```
 /etc/slip/secrets/
-├── walden-api.env      # KEY=value pairs
-├── walden-web.env
-└── sh-web.env
+├── sample-api.env      # KEY=value pairs
+├── sample-web.env
+└── blog.env
 ```
 
 Permissions: `600`, owned by the slip user.
@@ -466,10 +466,10 @@ Permissions: `600`, owned by the slip user.
 ### Setting secrets
 
 ```bash
-slip secrets set walden-api DATABASE_URL "postgres://user:pass@localhost:5432/walden"
-slip secrets set walden-api REDIS_URL "redis://localhost:6379/0"
-slip secrets list walden-api
-slip secrets rm walden-api OLD_KEY
+slip secrets set sample-api DATABASE_URL "postgres://user:pass@localhost:5432/sample"
+slip secrets set sample-api REDIS_URL "redis://localhost:6379/0"
+slip secrets list sample-api
+slip secrets rm sample-api OLD_KEY
 ```
 
 ### How they're injected
@@ -484,7 +484,7 @@ Could add a `[secrets]` section to app config:
 [secrets]
 source = "1password"
 vault = "Infrastructure"
-item = "walden-api-prod"
+item = "sample-api-prod"
 ```
 
 slipd would fetch secrets from 1Password at deploy time using the `op` CLI or Connect API. But plain env files are fine for v1.
@@ -584,7 +584,7 @@ GET /v1/status
   "caddy": "ok",
   "docker": "ok",
   "apps": {
-    "walden-api": {
+    "sample-api": {
       "status": "running",
       "tag": "sha-abc123f",
       "deployed_at": "2026-03-23T10:30:00Z",
@@ -600,13 +600,13 @@ GET /v1/status
 slipd logs to stdout (captured by systemd journal). Structured JSON logging:
 
 ```json
-{"level":"info","app":"walden-api","tag":"sha-abc123f","event":"deploy_started","deploy_id":"dep_01JQXYZ"}
-{"level":"info","app":"walden-api","event":"image_pulled","duration_ms":3200}
-{"level":"info","app":"walden-api","event":"container_started","container_id":"a1b2c3d4","port":49152}
-{"level":"info","app":"walden-api","event":"health_check_passed","attempts":2}
-{"level":"info","app":"walden-api","event":"caddy_route_updated","upstream":"localhost:49152"}
-{"level":"info","app":"walden-api","event":"old_container_stopped","container_id":"e5f6g7h8"}
-{"level":"info","app":"walden-api","event":"deploy_completed","duration_ms":8500}
+{"level":"info","app":"sample-api","tag":"sha-abc123f","event":"deploy_started","deploy_id":"dep_01JQXYZ"}
+{"level":"info","app":"sample-api","event":"image_pulled","duration_ms":3200}
+{"level":"info","app":"sample-api","event":"container_started","container_id":"a1b2c3d4","port":49152}
+{"level":"info","app":"sample-api","event":"health_check_passed","attempts":2}
+{"level":"info","app":"sample-api","event":"caddy_route_updated","upstream":"localhost:49152"}
+{"level":"info","app":"sample-api","event":"old_container_stopped","container_id":"e5f6g7h8"}
+{"level":"info","app":"sample-api","event":"deploy_completed","duration_ms":8500}
 ```
 
 ### Future: notifications
@@ -658,7 +658,7 @@ Compare this to SSH-based tools where CI gets a private key that provides full s
 - `/v1/status`, `/v1/apps`, etc. are Tailscale-only — for the CLI
 - Best of both worlds
 
-Recommendation: **Option C** for our setup.
+Recommendation: **Option C** for public CI runners and private management access.
 
 ---
 
@@ -712,7 +712,7 @@ The core architecture validation is the key takeaway: the Caddy admin API approa
 | Config dir | /etc/slip/ |
 | Systemd service | slipd.service |
 | Docker network | slip |
-| Container prefix | slip- (e.g. slip-walden-api-abc123f) |
+| Container prefix | slip- (e.g. slip-sample-api-abc123f) |
 
 ---
 
@@ -806,7 +806,7 @@ The minimum viable deploy daemon. One app, one server, happy path only.
 1. **Should `slip` support Docker Compose apps?** v1 handles single-container apps. Multi-container (e.g., app + worker + redis) could be a Phase 5 feature. For now, each container is an independent app.
 
 2. **How should Caddy be installed?** Options:
-   - User installs Caddy themselves (our current approach on sietch)
+   - User installs Caddy themselves
    - `slip init` installs it
    - Ship a Docker Compose file that runs Caddy + slipd together
    

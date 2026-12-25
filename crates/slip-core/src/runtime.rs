@@ -404,6 +404,16 @@ pub trait RuntimeBackend: Send + Sync {
         container_id: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RuntimeError>> + Send + 'a>>;
 
+    /// Verify the full ID and Slip labels before reporting a deployment's state.
+    fn inspect_app<'a>(
+        &'a self,
+        _id: &'a str,
+        _app: &'a str,
+        _tag: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<AppInspection, RuntimeError>> + Send + 'a>> {
+        Box::pin(async { Err(RuntimeError::Unsupported("app inspection".into())) })
+    }
+
     /// Check if a container is currently running.
     fn container_is_running<'a>(
         &'a self,
@@ -734,6 +744,14 @@ pub struct ContainerInfo {
     pub state: String,
     /// The `slip.tag` label value, if present.
     pub tag: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum AppInspection {
+    Missing,
+    Stopped,
+    /// Slip publishes one TCP port per standalone HTTP container.
+    Running(Option<u16>),
 }
 
 /// Which stream a log line came from.
