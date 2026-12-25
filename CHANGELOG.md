@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve memory and CPU limits when `slip apply` updates older servers.
 - Use the previous image’s configuration during recreate fallback.
 - Honor Podman tmpfs ownership when both IDs match the configured container user.
+- Prevented Caddy route ID collisions between loopback listeners and apps
+  whose names start with `listen-` (#75).
+- Made listener swaps and removals atomic per app, preserving concurrent
+  Caddy edits. Switching to loopback now fails if Slip cannot remove the
+  public route (#75).
 
 ## [0.2.0] - 2026-12-07
 
