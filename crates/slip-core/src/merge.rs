@@ -13,21 +13,26 @@
 //! - Extra repo metadata (kind, manifest, pod containers, preview) is kept
 //!   alongside the merged `AppConfig` in `MergedConfig`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::config::AppConfig;
+use crate::config::{
+    AppConfig, AppSecurityConfig, parse_tmpfs_entry, validate_app_command,
+    validate_resource_config, validate_security_config,
+};
 use crate::error::ConfigError;
 use crate::repo_config::{PreviewConfig, RepoConfig};
 
 /// A fully-resolved route after merging repo + server config.
 ///
-/// The server provides the `hostname`, the repo provides the `port` and
-/// `container` (pod mode). If the repo doesn't specify a port, the server's
-/// port is used.
+/// The server provides the `hostname` or loopback `listen` address; the repo
+/// provides the `port` and `container` (pod mode). If the repo doesn't specify
+/// a port, the server's port is used.
 #[derive(Debug, Clone)]
 pub struct MergedRoute {
-    /// Hostname/domain for this route (from server config).
-    pub hostname: String,
+    /// Hostname/domain for this route (from server config), if using `:443` routing.
+    pub hostname: Option<String>,
+    /// Fixed loopback HTTP-only listener address (from server config), if using `routing.listen`.
+    pub listen: Option<String>,
     /// Port to route to (from repo config, falling back to server config).
     pub port: u16,
     /// Which container to route to (pod mode only, from repo config).
@@ -63,7 +68,26 @@ pub struct MergedVolume {
 /// Returns [`ConfigError::VolumeMissingHostPath`] if a repo-declared volume has
 /// no matching `host_path` in the server config.
 pub fn merge_config(server: &AppConfig, repo: &RepoConfig) -> Result<MergedConfig, ConfigError> {
+    // Validate inputs up front so invalid repo or server values are never
+    // silently masked by precedence rules.
+    validate_app_command(server.app.command.as_deref())?;
+    validate_app_command(repo.app.command.as_deref())?;
+    validate_resource_config(&server.resources)?;
+    if let Some(ref repo_res) = repo.defaults.resources {
+        validate_resource_config(repo_res)?;
+    }
+    if let Some(preview_res) = repo.preview.as_ref().and_then(|p| p.resources.as_ref()) {
+        validate_resource_config(preview_res)?;
+    }
+    validate_security_config(&server.security)?;
+    validate_security_config(&repo.security)?;
+
     let mut merged = server.clone();
+
+    // ── Command: server wins if set, else repo ───────────────────────────────
+    if merged.app.command.is_none() {
+        merged.app.command = repo.app.command.clone();
+    }
 
     // ── Health: repo provides path default if server didn't set one ──────────
     if merged.health.path.is_none() {
@@ -81,7 +105,14 @@ pub fn merge_config(server: &AppConfig, repo: &RepoConfig) -> Result<MergedConfi
         if merged.resources.cpus.is_none() {
             merged.resources.cpus = defaults.cpus.clone();
         }
+        if merged.resources.pids_limit.is_none() {
+            merged.resources.pids_limit = defaults.pids_limit;
+        }
     }
+
+    // ── Security: downward-only merge (server wins per-field / per-target) ───
+    merged.security = merge_security(&server.security, &repo.security)?;
+    validate_security_config(&merged.security)?;
 
     // ── Volumes: match repo volumes to server volumes by mount_path ─────────
     // Build a map of server volumes keyed by mount_path.
@@ -133,7 +164,34 @@ pub fn merge_config(server: &AppConfig, repo: &RepoConfig) -> Result<MergedConfi
         }
     }
 
-    // ── Routes: merge server hostnames with repo ports/containers ────────────
+    // ── Routes: validate server + repo routing, then merge targets with ports ─
+    crate::config::validate_app_routing(&server.app.name, &server.routing)?;
+    if let Some(ref listen) = repo.routing.listen {
+        crate::config::parse_loopback_listen_addr(listen)?;
+        if repo
+            .routing
+            .domain
+            .as_deref()
+            .is_some_and(|d| !d.is_empty())
+        {
+            return Err(ConfigError::Merge(
+                "repo routing sets both domain and listen — they are mutually exclusive"
+                    .to_string(),
+            ));
+        }
+    }
+    for (i, rr) in repo.routing.routes.iter().enumerate() {
+        if let Some(ref listen) = rr.listen {
+            crate::config::parse_loopback_listen_addr(listen)?;
+            if rr.hostname.as_deref().is_some_and(|h| !h.is_empty()) {
+                return Err(ConfigError::Merge(format!(
+                    "repo routing.routes[{i}] sets both hostname and listen — \
+                     they are mutually exclusive"
+                )));
+            }
+        }
+    }
+
     let server_routes = server.routing.effective_routes();
     let repo_routes = repo.routing.effective_routes();
 
@@ -142,20 +200,21 @@ pub fn merge_config(server: &AppConfig, repo: &RepoConfig) -> Result<MergedConfi
         vec![]
     } else if !server_routes.is_empty() && repo_routes.is_empty() {
         // Only server has routes (single-route backward compat).
-        // Use server hostname + server port.
+        // Use server hostname/listen + server port.
         server_routes
             .iter()
             .map(|sr| MergedRoute {
                 hostname: sr.hostname.clone(),
+                listen: sr.listen.clone(),
                 port: sr.port.unwrap_or(0),
                 container: None,
                 kind: "http".to_string(),
             })
             .collect()
     } else if server_routes.is_empty() && !repo_routes.is_empty() {
-        // Only repo has routes — error: repo declares routes but server provides no hostnames.
+        // Only repo has routes — error: repo declares routes but server provides no targets.
         return Err(ConfigError::Merge(format!(
-            "repo declares {} route(s) but server config has no hostnames",
+            "repo declares {} route(s) but server config has no hostnames or listen addresses",
             repo_routes.len()
         )));
     } else {
@@ -174,6 +233,7 @@ pub fn merge_config(server: &AppConfig, repo: &RepoConfig) -> Result<MergedConfi
                 let port = rr.port.or(sr.port).unwrap_or(0);
                 MergedRoute {
                     hostname: sr.hostname.clone(),
+                    listen: sr.listen.clone(),
                     port,
                     container: rr.container.clone(),
                     kind: rr.kind.clone(),
@@ -219,6 +279,52 @@ pub fn merge_config(server: &AppConfig, repo: &RepoConfig) -> Result<MergedConfi
     })
 }
 
+/// Merge server and repo `[security]` settings with downward-only semantics.
+///
+/// - `user`: server wins if set, else repo.
+/// - `read_only` / `no_new_privileges`: logical OR (either side hardening applies).
+/// - `cap_drop`: deduplicated union (server entries first, then repo entries).
+/// - `tmpfs`: server entries plus any repo entries whose normalized target path
+///   is not already configured by the server.
+fn merge_security(
+    server: &AppSecurityConfig,
+    repo: &AppSecurityConfig,
+) -> Result<AppSecurityConfig, ConfigError> {
+    let mut cap_drop = server.cap_drop.clone();
+    let mut seen_caps: HashSet<&str> = server
+        .cap_drop
+        .iter()
+        .map(|c| c.strip_prefix("CAP_").unwrap_or(c.as_str()))
+        .collect();
+    for cap in &repo.cap_drop {
+        let normalized = cap.strip_prefix("CAP_").unwrap_or(cap.as_str());
+        if seen_caps.insert(normalized) {
+            cap_drop.push(cap.clone());
+        }
+    }
+
+    let mut tmpfs = server.tmpfs.clone();
+    let mut seen_targets: HashSet<&str> = HashSet::new();
+    for entry in &server.tmpfs {
+        let (target, _) = parse_tmpfs_entry(entry)?;
+        seen_targets.insert(target);
+    }
+    for entry in &repo.tmpfs {
+        let (target, _) = parse_tmpfs_entry(entry)?;
+        if seen_targets.insert(target) {
+            tmpfs.push(entry.clone());
+        }
+    }
+
+    Ok(AppSecurityConfig {
+        user: server.user.clone().or_else(|| repo.user.clone()),
+        read_only: server.read_only || repo.read_only,
+        no_new_privileges: server.no_new_privileges || repo.no_new_privileges,
+        cap_drop,
+        tmpfs,
+    })
+}
+
 /// The result of merging repo + server config.
 ///
 /// Contains the merged `AppConfig` (base: server, enriched with repo defaults)
@@ -254,12 +360,12 @@ mod tests {
 
     use super::*;
     use crate::config::{
-        AppConfig, AppInfo, DeployConfig, HealthConfig, NetworkConfig, ResourceConfig,
-        RoutingConfig,
+        AppConfig, AppInfo, AppSecurityConfig, DeployConfig, HealthConfig, NetworkConfig,
+        ResourceConfig, RoutingConfig,
     };
     use crate::repo_config::{
-        RemoteConfig, RepoAppInfo, RepoConfig, RepoDefaults, RepoHealthConfig, RepoResourceConfig,
-        RepoRouteEntry, RepoRoutingConfig,
+        RemoteConfig, RepoAppInfo, RepoConfig, RepoDefaults, RepoHealthConfig, RepoRouteEntry,
+        RepoRoutingConfig,
     };
 
     fn base_server_config() -> AppConfig {
@@ -268,9 +374,11 @@ mod tests {
                 name: "testapp".to_string(),
                 image: "ghcr.io/org/testapp".to_string(),
                 secret: None,
+                command: None,
             },
             routing: RoutingConfig {
                 domain: Some("testapp.example.com".to_string()),
+                listen: None,
                 port: Some(3000),
                 routes: vec![],
                 tls: None,
@@ -292,6 +400,7 @@ mod tests {
             env: HashMap::new(),
             env_file: None,
             resources: ResourceConfig::default(),
+            security: AppSecurityConfig::default(),
             network: NetworkConfig::default(),
             preview: None,
             volumes: Vec::new(),
@@ -306,6 +415,7 @@ mod tests {
                 kind: "container".to_string(),
                 manifest: None,
                 image: None,
+                command: None,
             },
             health: RepoHealthConfig::default(),
             routing: RepoRoutingConfig::default(),
@@ -316,6 +426,7 @@ mod tests {
             deploy: None,
             remote: RemoteConfig::default(),
             needs: BTreeMap::new(),
+            security: AppSecurityConfig::default(),
         }
     }
 
@@ -379,9 +490,10 @@ mod tests {
     fn merge_repo_provides_resource_defaults() {
         let server = base_server_config();
         let mut repo = minimal_repo_config("testapp");
-        repo.defaults.resources = Some(RepoResourceConfig {
+        repo.defaults.resources = Some(ResourceConfig {
             memory: Some("512m".to_string()),
             cpus: Some("0.5".to_string()),
+            pids_limit: None,
         });
 
         let merged = merge_config(&server, &repo).unwrap();
@@ -399,9 +511,10 @@ mod tests {
         server.resources.cpus = Some("2.0".to_string());
 
         let mut repo = minimal_repo_config("testapp");
-        repo.defaults.resources = Some(RepoResourceConfig {
+        repo.defaults.resources = Some(ResourceConfig {
             memory: Some("256m".to_string()),
             cpus: Some("0.25".to_string()),
+            pids_limit: None,
         });
 
         let merged = merge_config(&server, &repo).unwrap();
@@ -420,9 +533,10 @@ mod tests {
         // server.resources.cpus is None
 
         let mut repo = minimal_repo_config("testapp");
-        repo.defaults.resources = Some(RepoResourceConfig {
+        repo.defaults.resources = Some(ResourceConfig {
             memory: Some("256m".to_string()),
             cpus: Some("0.5".to_string()),
+            pids_limit: None,
         });
 
         let merged = merge_config(&server, &repo).unwrap();
@@ -484,7 +598,7 @@ mod tests {
             },
             crate::repo_config::RepoVolume {
                 mount_path: "/app/config".to_string(),
-                read_only: false, // server overrides to true
+                read_only: false,
             },
         ];
         cfg
@@ -509,7 +623,7 @@ mod tests {
 
     #[test]
     fn merge_volumes_repo_only_errors() {
-        let server = base_server_config(); // no server volumes
+        let server = base_server_config();
         let repo = repo_with_volumes();
 
         let result = merge_config(&server, &repo);
@@ -621,7 +735,10 @@ mod tests {
         let merged = merge_config(&server, &repo).unwrap();
 
         assert_eq!(merged.routes.len(), 1);
-        assert_eq!(merged.routes[0].hostname, "testapp.example.com");
+        assert_eq!(
+            merged.routes[0].hostname.as_deref(),
+            Some("testapp.example.com")
+        );
         assert_eq!(merged.routes[0].port, 8080);
         assert_eq!(merged.routes[0].container.as_deref(), Some("web"));
         assert_eq!(merged.routes[0].kind, "http");
@@ -632,13 +749,16 @@ mod tests {
         // When repo doesn't specify port, fall back to server port
         let server = base_server_config();
         let mut repo = minimal_repo_config("testapp");
-        repo.routing.port = None; // repo has no port
+        repo.routing.port = None;
 
         let merged = merge_config(&server, &repo).unwrap();
 
         assert_eq!(merged.routes.len(), 1);
-        assert_eq!(merged.routes[0].hostname, "testapp.example.com");
-        assert_eq!(merged.routes[0].port, 3000); // falls back to server port
+        assert_eq!(
+            merged.routes[0].hostname.as_deref(),
+            Some("testapp.example.com")
+        );
+        assert_eq!(merged.routes[0].port, 3000);
         assert!(merged.routes[0].container.is_none());
         assert_eq!(merged.routes[0].kind, "http");
     }
@@ -648,12 +768,14 @@ mod tests {
         let mut server = base_server_config();
         server.routing.routes = vec![
             crate::config::RouteEntry {
-                hostname: "api.example.com".to_string(),
+                hostname: Some("api.example.com".to_string()),
+                listen: None,
                 port: None,
                 tls: None,
             },
             crate::config::RouteEntry {
-                hostname: "admin.example.com".to_string(),
+                hostname: Some("admin.example.com".to_string()),
+                listen: None,
                 port: None,
                 tls: None,
             },
@@ -662,11 +784,15 @@ mod tests {
         let mut repo = minimal_repo_config("testapp");
         repo.routing.routes = vec![
             RepoRouteEntry {
+                hostname: None,
+                listen: None,
                 port: Some(3000),
                 container: Some("web".to_string()),
                 kind: "http".to_string(),
             },
             RepoRouteEntry {
+                hostname: None,
+                listen: None,
                 port: Some(3001),
                 container: Some("admin".to_string()),
                 kind: "http".to_string(),
@@ -676,11 +802,17 @@ mod tests {
         let merged = merge_config(&server, &repo).unwrap();
 
         assert_eq!(merged.routes.len(), 2);
-        assert_eq!(merged.routes[0].hostname, "api.example.com");
+        assert_eq!(
+            merged.routes[0].hostname.as_deref(),
+            Some("api.example.com")
+        );
         assert_eq!(merged.routes[0].port, 3000);
         assert_eq!(merged.routes[0].container.as_deref(), Some("web"));
         assert_eq!(merged.routes[0].kind, "http");
-        assert_eq!(merged.routes[1].hostname, "admin.example.com");
+        assert_eq!(
+            merged.routes[1].hostname.as_deref(),
+            Some("admin.example.com")
+        );
         assert_eq!(merged.routes[1].port, 3001);
         assert_eq!(merged.routes[1].container.as_deref(), Some("admin"));
         assert_eq!(merged.routes[1].kind, "http");
@@ -690,7 +822,8 @@ mod tests {
     fn merge_multi_route_length_mismatch_error() {
         let mut server = base_server_config();
         server.routing.routes = vec![crate::config::RouteEntry {
-            hostname: "api.example.com".to_string(),
+            hostname: Some("api.example.com".to_string()),
+            listen: None,
             port: None,
             tls: None,
         }];
@@ -698,11 +831,15 @@ mod tests {
         let mut repo = minimal_repo_config("testapp");
         repo.routing.routes = vec![
             RepoRouteEntry {
+                hostname: None,
+                listen: None,
                 port: Some(3000),
                 container: None,
                 kind: "http".to_string(),
             },
             RepoRouteEntry {
+                hostname: None,
+                listen: None,
                 port: Some(3001),
                 container: None,
                 kind: "http".to_string(),
@@ -726,6 +863,8 @@ mod tests {
         server.routing.port = None;
         let mut repo = minimal_repo_config("testapp");
         repo.routing.routes = vec![RepoRouteEntry {
+            hostname: None,
+            listen: None,
             port: Some(3000),
             container: None,
             kind: "http".to_string(),
@@ -759,12 +898,14 @@ mod tests {
         let mut server = base_server_config();
         server.routing.routes = vec![
             crate::config::RouteEntry {
-                hostname: "api.example.com".to_string(),
+                hostname: Some("api.example.com".to_string()),
+                listen: None,
                 port: None,
                 tls: None,
             },
             crate::config::RouteEntry {
-                hostname: "worker.example.com".to_string(),
+                hostname: Some("worker.example.com".to_string()),
+                listen: None,
                 port: None,
                 tls: None,
             },
@@ -773,11 +914,15 @@ mod tests {
         let mut repo = minimal_repo_config("testapp");
         repo.routing.routes = vec![
             RepoRouteEntry {
+                hostname: None,
+                listen: None,
                 port: Some(3000),
                 container: Some("web".to_string()),
                 kind: "http".to_string(),
             },
             RepoRouteEntry {
+                hostname: None,
+                listen: None,
                 port: Some(0),
                 container: Some("worker".to_string()),
                 kind: "worker".to_string(),
@@ -1028,5 +1173,177 @@ mod tests {
         });
 
         assert!(merge_config(&server, &repo).is_err());
+    }
+
+    #[test]
+    fn merge_loopback_listen_single_and_pod_multi_route() {
+        // Single-route loopback listen with repo-provided port.
+        let mut server = base_server_config();
+        server.routing.domain = None;
+        server.routing.listen = Some("127.0.0.1:14889".to_string());
+        server.routing.port = None;
+
+        let mut repo = minimal_repo_config("testapp");
+        repo.routing.port = Some(3000);
+
+        let merged = merge_config(&server, &repo).unwrap();
+        assert_eq!(merged.routes.len(), 1);
+        assert!(merged.routes[0].hostname.is_none());
+        assert_eq!(merged.routes[0].listen.as_deref(), Some("127.0.0.1:14889"));
+        assert_eq!(merged.routes[0].port, 3000);
+
+        // Pod multi-route with two loopback listeners.
+        let mut pod_server = base_server_config();
+        pod_server.routing.domain = None;
+        pod_server.routing.routes = vec![
+            crate::config::RouteEntry {
+                hostname: None,
+                listen: Some("127.0.0.1:14889".to_string()),
+                port: None,
+                tls: None,
+            },
+            crate::config::RouteEntry {
+                hostname: None,
+                listen: Some("[::1]:14890".to_string()),
+                port: None,
+                tls: None,
+            },
+        ];
+        let mut pod_repo = minimal_repo_config("testapp");
+        pod_repo.app.kind = "pod".to_string();
+        pod_repo.routing.routes = vec![
+            RepoRouteEntry {
+                hostname: None,
+                listen: None,
+                port: Some(3000),
+                container: Some("web".to_string()),
+                kind: "http".to_string(),
+            },
+            RepoRouteEntry {
+                hostname: None,
+                listen: None,
+                port: Some(3001),
+                container: Some("admin".to_string()),
+                kind: "http".to_string(),
+            },
+        ];
+
+        let merged_pod = merge_config(&pod_server, &pod_repo).unwrap();
+        assert_eq!(merged_pod.routes.len(), 2);
+        assert_eq!(
+            merged_pod.routes[0].listen.as_deref(),
+            Some("127.0.0.1:14889")
+        );
+        assert_eq!(merged_pod.routes[0].container.as_deref(), Some("web"));
+        assert_eq!(merged_pod.routes[1].listen.as_deref(), Some("[::1]:14890"));
+        assert_eq!(merged_pod.routes[1].container.as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn merge_rejects_invalid_loopback_listen() {
+        let mut server = base_server_config();
+        server.routing.domain = None;
+        server.routing.listen = Some("0.0.0.0:14889".to_string());
+        let repo = minimal_repo_config("testapp");
+        assert!(merge_config(&server, &repo).is_err());
+    }
+
+    // ── Security, pids_limit, and command merge ──────────────────────────────
+
+    #[test]
+    fn merge_pids_limit_and_command_server_wins_else_repo() {
+        let mut server = base_server_config();
+        let mut repo = minimal_repo_config("testapp");
+        repo.defaults.resources = Some(ResourceConfig {
+            memory: None,
+            cpus: None,
+            pids_limit: Some(64),
+        });
+        repo.app.command = Some(vec!["node".into(), "repo.js".into()]);
+
+        let merged = merge_config(&server, &repo).unwrap();
+        assert_eq!(merged.app.resources.pids_limit, Some(64));
+        assert_eq!(
+            merged.app.app.command.as_deref(),
+            Some(&["node".to_string(), "repo.js".to_string()][..])
+        );
+
+        server.resources.pids_limit = Some(128);
+        server.app.command = Some(vec!["node".into(), "server.js".into()]);
+        let merged = merge_config(&server, &repo).unwrap();
+        assert_eq!(merged.app.resources.pids_limit, Some(128));
+        assert_eq!(
+            merged.app.app.command.as_deref(),
+            Some(&["node".to_string(), "server.js".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn merge_security_is_downward_only_with_server_precedence() {
+        let mut server = base_server_config();
+        server.security = AppSecurityConfig {
+            user: Some("2000:2000".into()),
+            read_only: false,
+            no_new_privileges: true,
+            cap_drop: vec!["NET_RAW".into()],
+            tmpfs: vec!["/tmp:size=256m".into()],
+        };
+        let mut repo = minimal_repo_config("testapp");
+        repo.security = AppSecurityConfig {
+            user: Some("1000:1000".into()),
+            read_only: true,
+            no_new_privileges: false,
+            cap_drop: vec!["ALL".into(), "CAP_NET_RAW".into()],
+            tmpfs: vec!["/tmp:size=64m".into(), "/run:size=16m".into()],
+        };
+
+        let merged = merge_config(&server, &repo).unwrap();
+        assert_eq!(merged.app.security.user.as_deref(), Some("2000:2000"));
+        assert!(merged.app.security.read_only);
+        assert!(merged.app.security.no_new_privileges);
+        assert_eq!(merged.app.security.cap_drop, vec!["NET_RAW", "ALL"]);
+        assert_eq!(
+            merged.app.security.tmpfs,
+            vec!["/tmp:size=256m", "/run:size=16m"]
+        );
+
+        // Non-canonical repo tmpfs path cannot bypass server-wins target dedup.
+        let mut bypass_repo = minimal_repo_config("testapp");
+        bypass_repo.security.tmpfs = vec!["//tmp:size=1g".into()];
+        assert!(merge_config(&server, &bypass_repo).is_err());
+    }
+
+    #[test]
+    fn merge_rejects_invalid_security_pids_or_command() {
+        let server = base_server_config();
+
+        let mut bad_sec = minimal_repo_config("testapp");
+        bad_sec.security.cap_drop = vec!["lowercase".into()];
+        assert!(merge_config(&server, &bad_sec).is_err());
+
+        let mut bad_pids = minimal_repo_config("testapp");
+        bad_pids.defaults.resources = Some(ResourceConfig {
+            pids_limit: Some(-5),
+            ..Default::default()
+        });
+        assert!(merge_config(&server, &bad_pids).is_err());
+
+        let mut bad_preview_pids = minimal_repo_config("testapp");
+        bad_preview_pids.preview = Some(PreviewConfig {
+            enabled: true,
+            ttl: None,
+            max: None,
+            resources: Some(ResourceConfig {
+                pids_limit: Some(0),
+                ..Default::default()
+            }),
+            database: None,
+            hooks: None,
+        });
+        assert!(merge_config(&server, &bad_preview_pids).is_err());
+
+        let mut bad_cmd = minimal_repo_config("testapp");
+        bad_cmd.app.command = Some(vec![]);
+        assert!(merge_config(&server, &bad_cmd).is_err());
     }
 }

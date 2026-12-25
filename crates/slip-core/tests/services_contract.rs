@@ -1136,16 +1136,55 @@ fn e2e_build_state(
     (state, ctrl, db)
 }
 
-/// Start a minimal HTTP server that accepts any request and returns 200.
-/// This stands in for a real Caddy admin API during the deploy test; the
-/// `CaddyClient` makes PATCH/POST/GET/DELETE requests to it, all of which
-/// succeed. Returns the server's bind address.
-///
-/// The server runs in a spawned tokio task and lives for the duration of the
-/// test (the JoinHandle is leaked). On test completion, the task is dropped
-/// when the tokio runtime shuts down.
+/// Model the bootstrapped Caddy admin API used by a hostname deploy.
 fn start_mock_caddy() -> String {
-    use axum::routing::any;
+    use axum::{
+        Json,
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+    };
+    use serde_json::{Value, json};
+
+    struct Config {
+        servers: serde_json::Map<String, Value>,
+        revision: u64,
+    }
+
+    impl Config {
+        fn etag(&self) -> String {
+            format!("\"/config/ {:x}\"", self.revision)
+        }
+    }
+
+    type Shared = std::sync::Arc<tokio::sync::Mutex<Config>>;
+
+    async fn read_config(State(state): State<Shared>) -> impl axum::response::IntoResponse {
+        let config = state.lock().await;
+        (
+            [("etag", config.etag())],
+            Json(json!({"apps": {"http": {"servers": config.servers}}})),
+        )
+    }
+
+    async fn replace_servers(
+        State(state): State<Shared>,
+        headers: HeaderMap,
+        Json(servers): Json<serde_json::Map<String, Value>>,
+    ) -> StatusCode {
+        let mut config = state.lock().await;
+        let Some(tag) = headers.get("if-match") else {
+            return StatusCode::PRECONDITION_REQUIRED;
+        };
+        if tag != config.etag().as_str() {
+            return StatusCode::PRECONDITION_FAILED;
+        }
+        if servers != config.servers {
+            config.servers = servers;
+            config.revision += 1;
+        }
+        StatusCode::OK
+    }
 
     // Bind to an ephemeral port.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock caddy");
@@ -1154,14 +1193,70 @@ fn start_mock_caddy() -> String {
     listener.set_nonblocking(true).expect("set_nonblocking");
     let listener = tokio::net::TcpListener::from_std(listener).expect("from_std");
 
-    // Any path, any method → 200 OK.
-    let app = axum::Router::new().route("/{*path}", any(|| async { "ok" }));
+    let state = Config {
+        servers: [("slip".into(), json!({"listen": [":443"], "routes": []}))]
+            .into_iter()
+            .collect(),
+        revision: 1,
+    };
+    let app = axum::Router::new()
+        .route("/config/", get(read_config))
+        .route("/config/apps/http/servers", post(replace_servers))
+        .with_state(std::sync::Arc::new(tokio::sync::Mutex::new(state)));
 
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
 
     format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn mock_caddy_persists_routes_and_rejects_stale_writes() {
+    let url = start_mock_caddy();
+    let client = slip_core::CaddyClient::new(url.clone());
+    let http = reqwest::Client::new();
+    let config = format!("{url}/config/");
+    let initial = http.get(&config).send().await.unwrap();
+    let old_tag = initial.headers()["etag"].clone();
+    let old = initial.json::<serde_json::Value>().await.unwrap();
+    client
+        .set_route("test", "test.example.com", 5432)
+        .await
+        .unwrap();
+    let stale = http
+        .post(format!("{url}/config/apps/http/servers"))
+        .header("if-match", old_tag)
+        .json(&old["apps"]["http"]["servers"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), reqwest::StatusCode::PRECONDITION_FAILED);
+    let current = http
+        .get(&config)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let server = &current["apps"]["http"]["servers"]["slip"];
+    assert_eq!(server["listen"], serde_json::json!([":443"]));
+    assert_eq!(server["routes"][0]["@id"], "slip-test-0");
+    assert_eq!(
+        server["routes"][0]["match"][0]["host"][0],
+        "test.example.com"
+    );
+    client.remove_route("test").await.unwrap();
+    let removed = http
+        .get(&config)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(removed, old);
 }
 
 /// Build a management-authenticated JSON request for the axum router.
@@ -1321,8 +1416,6 @@ async fn contract_slip107_e2e_apply_bind_env_client() {
 
     runtime.ensure_network("slip").await.expect("network");
 
-    // Start a mock Caddy HTTP server that accepts any request (stands in for
-    // the real Caddy admin API during the deploy test).
     let caddy_url = start_mock_caddy();
 
     let (state, ctrl, _db) =
@@ -2339,9 +2432,11 @@ fn build_podman_hook_deploy_state(
             name: app_name.to_string(),
             image: HOOK_TEST_IMAGE.to_string(),
             secret: None,
+            command: None,
         },
         routing: slip_core::RoutingConfig {
             domain: Some(format!("{app_name}.example.test")),
+            listen: None,
             port: Some(8080),
             routes: vec![],
             tls: None,
@@ -2358,6 +2453,7 @@ fn build_podman_hook_deploy_state(
         env: std::collections::HashMap::new(),
         env_file: None,
         resources: slip_core::ResourceConfig::default(),
+        security: slip_core::AppSecurityConfig::default(),
         network: slip_core::NetworkConfig {
             name: "slip".to_string(),
         },

@@ -12,18 +12,21 @@ use bollard::container::{
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::image::CreateImageOptions;
 use bollard::models::{
-    ContainerInspectResponse, HostConfig, Mount, MountBindOptions, MountBindOptionsPropagationEnum,
-    MountTypeEnum, PortBinding,
+    ContainerInspectResponse, HostConfig, HostConfigLogConfig, Mount, MountBindOptions,
+    MountBindOptionsPropagationEnum, MountTypeEnum, PortBinding, RestartPolicy,
+    RestartPolicyNameEnum,
 };
 use bollard::network::CreateNetworkOptions;
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 
-use crate::config::ResourceConfig;
-use crate::error::{DockerError, RuntimeError};
+use crate::config::{
+    parse_tmpfs_entry, validate_app_command, validate_resource_config, validate_security_config,
+};
+use crate::error::{ConfigError, DockerError, RuntimeError};
 use crate::runtime::{
-    ContainerInfo, LogStream, LogStreamItem, OneShotResult, OneShotSpec, RegistryCredentials,
-    RuntimeBackend,
+    ContainerInfo, ContainerStartOptions, LogStream, LogStreamItem, OneShotResult, OneShotSpec,
+    RegistryCredentials, RuntimeBackend,
 };
 
 /// A thin wrapper around [`bollard::Docker`] providing higher-level container
@@ -103,92 +106,19 @@ impl DockerClient {
     ///
     /// Returns `(container_id, host_port)` where `host_port` is the ephemeral
     /// port that Docker assigned on `127.0.0.1`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn create_and_start(
         &self,
-        app_name: &str,
-        image: &str,
-        tag: &str,
-        container_port: u16,
-        env_vars: Vec<String>,
-        network: &str,
-        resources: &ResourceConfig,
-        volumes: &[crate::merge::MergedVolume],
+        opts: ContainerStartOptions<'_>,
     ) -> Result<(String, u16), DockerError> {
-        // Container name: slip-{app_name}-{tag_prefix}-{random_suffix}
-        // Random suffix prevents name collision on re-deploy of same tag
-        let tag_prefix = if tag.len() >= 12 { &tag[..12] } else { tag };
-        let suffix = &ulid::Ulid::new().to_string()[..8];
-        let container_name = format!("slip-{app_name}-{tag_prefix}-{suffix}");
+        let (container_name, config) = build_app_container_config(&opts, true)
+            .map_err(|e| DockerError::InvalidConfig(e.to_string()))?;
 
-        info!(container_name, image, tag, "creating container");
-
-        // Port bindings: container_port/tcp → 127.0.0.1 with ephemeral host port
-        // When container_port is 0 (worker apps), skip port binding entirely.
-        let port_bindings: Option<HashMap<String, Option<Vec<PortBinding>>>> =
-            if container_port == 0 {
-                None
-            } else {
-                let port_key = format!("{container_port}/tcp");
-                let mut bindings: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
-                bindings.insert(
-                    port_key.clone(),
-                    Some(vec![PortBinding {
-                        host_ip: Some("127.0.0.1".to_string()),
-                        host_port: None, // Docker assigns an ephemeral port
-                    }]),
-                );
-                Some(bindings)
-            };
-
-        // Labels
-        let mut labels: HashMap<String, String> = HashMap::new();
-        labels.insert("slip.app".to_string(), app_name.to_string());
-        labels.insert("slip.tag".to_string(), tag.to_string());
-        labels.insert("slip.managed".to_string(), "true".to_string());
-
-        // Resource limits
-        let memory = parse_memory_limit(&resources.memory);
-        let nano_cpus = parse_cpu_limit(&resources.cpus);
-
-        // Volume mounts (structured Mount API, not legacy Binds)
-        let mounts: Option<Vec<Mount>> = if volumes.is_empty() {
-            None
-        } else {
-            Some(
-                volumes
-                    .iter()
-                    .map(|v| Mount {
-                        typ: Some(MountTypeEnum::BIND),
-                        source: Some(v.host_path.clone()),
-                        target: Some(v.mount_path.clone()),
-                        read_only: Some(v.read_only),
-                        bind_options: Some(MountBindOptions {
-                            propagation: Some(MountBindOptionsPropagationEnum::RPRIVATE),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    })
-                    .collect(),
-            )
-        };
-
-        let host_config = HostConfig {
-            port_bindings,
-            network_mode: Some(network.to_string()),
-            memory,
-            nano_cpus,
-            mounts,
-            ..Default::default()
-        };
-
-        let config: Config<String> = Config {
-            image: Some(format!("{image}:{tag}")),
-            env: Some(env_vars),
-            labels: Some(labels),
-            host_config: Some(host_config),
-            ..Default::default()
-        };
+        info!(
+            container_name,
+            image = opts.image,
+            tag = opts.tag,
+            "creating container"
+        );
 
         let create_opts = CreateContainerOptions {
             name: container_name.clone(),
@@ -211,16 +141,16 @@ impl DockerClient {
         let info = self.docker.inspect_container(&container_id, None).await?;
 
         // Verify the container is actually running (not crashed immediately)
-        let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
-        if !running {
+        if !app_is_running(&info) {
             warn!(container_id, "container is not running after start");
+            let _ = self.stop_and_remove(&container_id).await;
             return Err(DockerError::ContainerNotRunning(container_id));
         }
 
-        let host_port = if container_port == 0 {
+        let host_port = if opts.container_port == 0 {
             0
         } else {
-            extract_host_port(&info, container_port)?
+            extract_host_port(&info, opts.container_port)?
         };
         info!(container_id, host_port, "container started and running");
 
@@ -304,8 +234,7 @@ impl DockerClient {
     /// Returns `Err` if the inspect call fails (e.g., container not found).
     pub async fn container_is_running(&self, container_id: &str) -> Result<bool, DockerError> {
         let info = self.docker.inspect_container(container_id, None).await?;
-        let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
-        Ok(running)
+        Ok(app_is_running(&info))
     }
 
     /// Extract a file from an image without starting a container.
@@ -475,6 +404,211 @@ impl DockerClient {
     }
 }
 
+// ─── Shared app container config builder (Docker + Podman) ───────────────────
+
+pub(crate) fn app_is_running(info: &ContainerInspectResponse) -> bool {
+    info.state
+        .as_ref()
+        .is_some_and(|state| state.running == Some(true) && state.restarting != Some(true))
+}
+
+pub(crate) fn worker_started_cleanly(info: &ContainerInspectResponse) -> bool {
+    app_is_running(info) && info.restart_count.unwrap_or_default() == 0
+}
+
+// Podman 5.7 rejects uid=/gid= in tmpfs options. On tmpfs, its U option
+// assigns both IDs from the process user. Never infer a missing ID.
+fn podman_tmpfs_options(options: &str, user: Option<&str>) -> Result<String, ConfigError> {
+    let mut flags = Vec::new();
+    let mut uid = None;
+    let mut gid = None;
+    for flag in options.split(',') {
+        match flag.split_once('=') {
+            Some(("uid", value)) if uid.is_none() => uid = Some(value),
+            Some(("gid", value)) if gid.is_none() => gid = Some(value),
+            Some(("uid" | "gid", _)) => {
+                return Err(ConfigError::Internal(
+                    "duplicate Podman tmpfs ownership option".into(),
+                ));
+            }
+            _ => flags.push(flag),
+        }
+    }
+    match (uid, gid) {
+        (None, None) => {}
+        (Some(uid), Some(gid)) if Some((uid, gid)) == user.and_then(|u| u.split_once(':')) => {
+            flags.push("U");
+        }
+        _ => {
+            return Err(ConfigError::Internal(
+                "Podman tmpfs uid and gid must both match numeric security.user (uid:gid)".into(),
+            ));
+        }
+    }
+    Ok(flags.join(","))
+}
+
+/// Build the container name and Bollard [`Config`] for an app container.
+///
+/// Shared by both [`DockerClient`] and [`crate::podman::PodmanBackend`] so
+/// restart policy, `[security]`, `[resources].pids_limit`, and `[app].command`
+/// behave identically across runtimes.
+///
+/// Docker uses bounded json-file logs and explicit tmpfs ownership;
+/// Podman keeps its default log driver and uses its native tmpfs options.
+pub(crate) fn build_app_container_config(
+    opts: &ContainerStartOptions<'_>,
+    is_docker: bool,
+) -> Result<(String, Config<String>), ConfigError> {
+    validate_app_command(opts.command)?;
+    validate_resource_config(opts.resources)?;
+    validate_security_config(opts.security)?;
+
+    // Container name: slip-{app_name}-{tag_prefix}-{random_suffix}
+    // Random suffix prevents name collision on re-deploy of same tag
+    let tag_prefix = if opts.tag.len() >= 12 {
+        &opts.tag[..12]
+    } else {
+        opts.tag
+    };
+    let suffix = &ulid::Ulid::new().to_string()[..8];
+    let container_name = format!("slip-{}-{tag_prefix}-{suffix}", opts.app_name);
+
+    // Port bindings: container_port/tcp → 127.0.0.1 with ephemeral host port.
+    // When container_port is 0 (worker apps), skip port binding entirely.
+    let port_bindings: Option<HashMap<String, Option<Vec<PortBinding>>>> =
+        if opts.container_port == 0 {
+            None
+        } else {
+            let port_key = format!("{}/tcp", opts.container_port);
+            let mut bindings: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
+            bindings.insert(
+                port_key,
+                Some(vec![PortBinding {
+                    host_ip: Some("127.0.0.1".to_string()),
+                    host_port: None, // Runtime assigns an ephemeral port
+                }]),
+            );
+            Some(bindings)
+        };
+
+    // Labels
+    let mut labels: HashMap<String, String> = HashMap::new();
+    labels.insert("slip.app".to_string(), opts.app_name.to_string());
+    labels.insert("slip.tag".to_string(), opts.tag.to_string());
+    labels.insert("slip.managed".to_string(), "true".to_string());
+
+    // Resource limits
+    let memory = parse_memory_limit(&opts.resources.memory);
+    let nano_cpus = parse_cpu_limit(&opts.resources.cpus);
+
+    // Volume mounts (structured Mount API, not legacy Binds)
+    let mounts: Option<Vec<Mount>> = if opts.volumes.is_empty() {
+        None
+    } else {
+        Some(
+            opts.volumes
+                .iter()
+                .map(|v| Mount {
+                    typ: Some(MountTypeEnum::BIND),
+                    source: Some(v.host_path.clone()),
+                    target: Some(v.mount_path.clone()),
+                    read_only: Some(v.read_only),
+                    bind_options: Some(MountBindOptions {
+                        propagation: Some(MountBindOptionsPropagationEnum::RPRIVATE),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    };
+
+    // Restart policy: production apps survive crashes & host reboots;
+    // ephemeral preview containers stay on `no`.
+    let restart_policy = Some(RestartPolicy {
+        name: Some(if opts.restart_unless_stopped {
+            RestartPolicyNameEnum::UNLESS_STOPPED
+        } else {
+            RestartPolicyNameEnum::NO
+        }),
+        ..Default::default()
+    });
+
+    // Bounded log rotation for Docker's default json-file driver.
+    let log_config = if is_docker {
+        Some(HostConfigLogConfig {
+            typ: Some("json-file".to_string()),
+            config: Some(HashMap::from([
+                ("max-size".to_string(), "10m".to_string()),
+                ("max-file".to_string(), "3".to_string()),
+            ])),
+        })
+    } else {
+        None
+    };
+
+    // Downward-only [security] hardening.
+    let readonly_rootfs = if opts.security.read_only {
+        Some(true)
+    } else {
+        None
+    };
+    let security_opt = if opts.security.no_new_privileges {
+        Some(vec!["no-new-privileges:true".to_string()])
+    } else {
+        None
+    };
+    let cap_drop = if opts.security.cap_drop.is_empty() {
+        None
+    } else {
+        Some(opts.security.cap_drop.clone())
+    };
+    let tmpfs = if opts.security.tmpfs.is_empty() {
+        None
+    } else {
+        let mut map = HashMap::with_capacity(opts.security.tmpfs.len());
+        for entry in &opts.security.tmpfs {
+            let (target, options) = parse_tmpfs_entry(entry)?;
+            let options = if is_docker {
+                options.to_string()
+            } else {
+                podman_tmpfs_options(options, opts.security.user.as_deref())?
+            };
+            map.insert(target.to_string(), options);
+        }
+        Some(map)
+    };
+
+    let host_config = HostConfig {
+        port_bindings,
+        network_mode: Some(opts.network.to_string()),
+        memory,
+        nano_cpus,
+        pids_limit: opts.resources.pids_limit,
+        mounts,
+        restart_policy,
+        log_config,
+        readonly_rootfs,
+        security_opt,
+        cap_drop,
+        tmpfs,
+        ..Default::default()
+    };
+
+    let config: Config<String> = Config {
+        image: Some(format!("{}:{}", opts.image, opts.tag)),
+        user: opts.security.user.clone(),
+        cmd: opts.command.map(|c| c.to_vec()),
+        env: Some(opts.env_vars.to_vec()),
+        labels: Some(labels),
+        host_config: Some(host_config),
+        ..Default::default()
+    };
+
+    Ok((container_name, config))
+}
+
 // ─── Tar extraction helper ────────────────────────────────────────────────────
 
 /// Extract a single file from a tar archive by matching the filename component
@@ -556,30 +690,13 @@ impl RuntimeBackend for DockerClient {
 
     fn create_and_start<'a>(
         &'a self,
-        app_name: &'a str,
-        image: &'a str,
-        tag: &'a str,
-        container_port: u16,
-        env_vars: Vec<String>,
-        network: &'a str,
-        resources: &'a ResourceConfig,
-        volumes: &'a [crate::merge::MergedVolume],
+        opts: ContainerStartOptions<'a>,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(String, u16), RuntimeError>> + Send + 'a>>
     {
         Box::pin(async move {
-            DockerClient::create_and_start(
-                self,
-                app_name,
-                image,
-                tag,
-                container_port,
-                env_vars,
-                network,
-                resources,
-                volumes,
-            )
-            .await
-            .map_err(RuntimeError::from)
+            DockerClient::create_and_start(self, opts)
+                .await
+                .map_err(RuntimeError::from)
         })
     }
 
@@ -625,6 +742,20 @@ impl RuntimeBackend for DockerClient {
             DockerClient::stop_and_remove(self, container_id)
                 .await
                 .map_err(RuntimeError::from)
+        })
+    }
+
+    fn worker_started_cleanly<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<bool, RuntimeError>> + Send + 'a>> {
+        Box::pin(async move {
+            let info = self
+                .docker
+                .inspect_container(id, None)
+                .await
+                .map_err(DockerError::Api)?;
+            Ok(worker_started_cleanly(&info))
         })
     }
 
@@ -1879,7 +2010,7 @@ mod tests {
             command: vec!["./migrate".to_string()],
             env_vars: vec![],
             network: "slip".to_string(),
-            resources: ResourceConfig::default(),
+            resources: crate::config::ResourceConfig::default(),
             volumes: vec![],
             timeout: std::time::Duration::from_secs(60),
             container_id_slot: None,
@@ -1899,5 +2030,149 @@ mod tests {
             Some("pre_swap")
         );
         assert_eq!(labels.get("slip.tag").map(String::as_str), Some("v1.0.0"));
+    }
+
+    // ── Shared Bollard container config builder tests ────────────────────────
+
+    #[test]
+    fn worker_rejects_restart_backoff_and_restarted_processes() {
+        let mut info = ContainerInspectResponse {
+            state: Some(bollard::models::ContainerState {
+                running: Some(true),
+                restarting: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!app_is_running(&info));
+        assert!(!worker_started_cleanly(&info));
+        info.state.as_mut().unwrap().restarting = Some(false);
+        info.restart_count = Some(1);
+        assert!(app_is_running(&info));
+        assert!(!worker_started_cleanly(&info));
+        info.restart_count = Some(0);
+        assert!(worker_started_cleanly(&info));
+    }
+
+    #[test]
+    fn podman_tmpfs_never_substitutes_different_ownership() {
+        for options in ["uid=1", "gid=2", "uid=1,gid=3", "uid=1,uid=1,gid=2"] {
+            assert!(podman_tmpfs_options(options, Some("1:2")).is_err());
+        }
+        assert!(podman_tmpfs_options("uid=1,gid=2", None).is_err());
+        assert_eq!(podman_tmpfs_options("rw,nodev", None).unwrap(), "rw,nodev");
+    }
+
+    #[test]
+    fn build_app_container_config_applies_hardening_defaults_and_runtime_diff() {
+        let env_vars = vec!["NODE_ENV=production".to_string()];
+        let resources = crate::config::ResourceConfig {
+            memory: Some("256m".to_string()),
+            cpus: Some("0.5".to_string()),
+            pids_limit: Some(64),
+        };
+        let security = crate::config::AppSecurityConfig {
+            user: Some("1000:1000".to_string()),
+            read_only: true,
+            no_new_privileges: true,
+            cap_drop: vec!["ALL".to_string()],
+            tmpfs: vec![
+                "/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000".to_string(),
+                "/run".to_string(),
+            ],
+        };
+        let cmd = vec!["node".to_string(), "dist/jobs.cjs".to_string()];
+
+        let make_opts = |restart_unless_stopped| ContainerStartOptions {
+            app_name: "jobs",
+            image: "ghcr.io/org/jobs",
+            tag: "v1",
+            container_port: 3000,
+            env_vars: &env_vars,
+            network: "slip",
+            resources: &resources,
+            volumes: &[],
+            security: &security,
+            command: Some(&cmd),
+            restart_unless_stopped,
+        };
+
+        // Docker production container: unless-stopped + json-file log rotation + hardening.
+        let (name, docker_cfg) = build_app_container_config(&make_opts(true), true).unwrap();
+        assert!(name.starts_with("slip-jobs-v1-"));
+        assert_eq!(docker_cfg.user.as_deref(), Some("1000:1000"));
+        assert_eq!(docker_cfg.cmd.as_deref(), Some(cmd.as_slice()));
+
+        let hc = docker_cfg.host_config.as_ref().unwrap();
+        assert_eq!(
+            hc.restart_policy.as_ref().and_then(|r| r.name),
+            Some(RestartPolicyNameEnum::UNLESS_STOPPED)
+        );
+        assert_eq!(hc.readonly_rootfs, Some(true));
+        assert_eq!(
+            hc.security_opt.as_deref(),
+            Some(&["no-new-privileges:true".to_string()][..])
+        );
+        assert_eq!(hc.cap_drop.as_deref(), Some(&["ALL".to_string()][..]));
+        assert_eq!(hc.pids_limit, Some(64));
+        let tmpfs = hc.tmpfs.as_ref().unwrap();
+        assert_eq!(
+            tmpfs.get("/tmp").map(String::as_str),
+            Some("rw,nosuid,nodev,size=128m,uid=1000,gid=1000")
+        );
+        assert_eq!(tmpfs.get("/run").map(String::as_str), Some(""));
+        let log_cfg = hc.log_config.as_ref().unwrap();
+        assert_eq!(log_cfg.typ.as_deref(), Some("json-file"));
+        let log_opts = log_cfg.config.as_ref().unwrap();
+        assert_eq!(log_opts.get("max-size").map(String::as_str), Some("10m"));
+        assert_eq!(log_opts.get("max-file").map(String::as_str), Some("3"));
+
+        // Podman production container: identical hardening + unless-stopped, default log driver.
+        let (_, podman_cfg) = build_app_container_config(&make_opts(true), false).unwrap();
+        let podman_hc = podman_cfg.host_config.as_ref().unwrap();
+        assert_eq!(
+            podman_hc.restart_policy.as_ref().and_then(|r| r.name),
+            Some(RestartPolicyNameEnum::UNLESS_STOPPED)
+        );
+        assert!(podman_hc.log_config.is_none());
+        assert_eq!(
+            podman_hc.tmpfs.as_ref().unwrap()["/tmp"],
+            "rw,nosuid,nodev,size=128m,U"
+        );
+        assert_eq!(podman_hc.readonly_rootfs, Some(true));
+        assert_eq!(podman_hc.pids_limit, Some(64));
+        assert_eq!(podman_cfg.user.as_deref(), Some("1000:1000"));
+        assert_eq!(podman_cfg.cmd.as_deref(), Some(cmd.as_slice()));
+
+        // Preview container: restart_policy = no, hardening still enforced.
+        let (_, preview_cfg) = build_app_container_config(&make_opts(false), true).unwrap();
+        let preview_hc = preview_cfg.host_config.as_ref().unwrap();
+        assert_eq!(
+            preview_hc.restart_policy.as_ref().and_then(|r| r.name),
+            Some(RestartPolicyNameEnum::NO)
+        );
+        assert_eq!(preview_hc.readonly_rootfs, Some(true));
+    }
+
+    #[test]
+    fn build_app_container_config_fails_closed_on_invalid_input() {
+        let bad_resources = crate::config::ResourceConfig {
+            pids_limit: Some(0),
+            ..Default::default()
+        };
+        let opts = ContainerStartOptions {
+            app_name: "bad",
+            image: "alpine",
+            tag: "latest",
+            container_port: 0,
+            env_vars: &[],
+            network: "slip",
+            resources: &bad_resources,
+            volumes: &[],
+            security: &crate::config::AppSecurityConfig::default(),
+            command: None,
+            restart_unless_stopped: true,
+        };
+        assert!(build_app_container_config(&opts, true).is_err());
     }
 }

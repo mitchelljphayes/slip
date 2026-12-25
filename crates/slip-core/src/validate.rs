@@ -81,6 +81,22 @@ pub enum ValidationError {
     /// A `[deploy.hooks.*]` configuration is invalid.
     #[error("deploy hook error: {message}")]
     HookValidationError { message: String },
+
+    /// Invalid routing configuration (e.g. non-loopback `listen` or conflicting `domain` + `listen`).
+    #[error("routing error: {message}")]
+    InvalidRouting { message: String },
+
+    /// Container security hardening configuration (`[security]`) is invalid.
+    #[error("security config error: {message}")]
+    SecurityValidationError { message: String },
+
+    /// Container resource limit (`[defaults.resources]` / `[preview.resources]`) is invalid.
+    #[error("resource config error: {message}")]
+    ResourceValidationError { message: String },
+
+    /// Exec-form `[app].command` override is invalid.
+    #[error("app command error: {message}")]
+    CommandValidationError { message: String },
 }
 
 // ─── Validation Result ────────────────────────────────────────────────────────
@@ -142,19 +158,45 @@ pub fn validate_repo_config(config: &RepoConfig, base_dir: &Path) -> ValidationR
     // Validate kind and manifest
     let kind = config.app.kind.to_lowercase();
     match kind.as_str() {
-        "pod" => match &config.app.manifest {
-            None => {
-                result.add_error(ValidationError::MissingManifest);
-            }
-            Some(manifest_path) => {
-                let full_path = base_dir.join(manifest_path);
-                if !full_path.exists() {
-                    result.add_error(ValidationError::ManifestNotFound {
-                        path: manifest_path.clone(),
-                    });
+        "pod" => {
+            match &config.app.manifest {
+                None => {
+                    result.add_error(ValidationError::MissingManifest);
+                }
+                Some(manifest_path) => {
+                    let full_path = base_dir.join(manifest_path);
+                    if !full_path.exists() {
+                        result.add_error(ValidationError::ManifestNotFound {
+                            path: manifest_path.clone(),
+                        });
+                    }
                 }
             }
-        },
+            if !config.security.is_empty() {
+                result.add_warning(
+                    "[security] is ignored for pod kind; configure securityContext in pod.yaml"
+                        .to_string(),
+                );
+            }
+            if config.app.command.is_some() {
+                result.add_warning(
+                    "app.command is ignored for pod kind; configure command in pod.yaml"
+                        .to_string(),
+                );
+            }
+            if config
+                .defaults
+                .resources
+                .as_ref()
+                .and_then(|r| r.pids_limit)
+                .is_some()
+            {
+                result.add_warning(
+                    "defaults.resources.pids_limit is ignored for pod kind; configure limits in pod.yaml"
+                        .to_string(),
+                );
+            }
+        }
         "container" if config.app.manifest.is_some() => {
             result.add_warning("manifest is ignored for container kind".to_string());
         }
@@ -167,6 +209,9 @@ pub fn validate_repo_config(config: &RepoConfig, base_dir: &Path) -> ValidationR
             }
             if config.routing.port.is_some() {
                 result.add_warning("routing.port is ignored for worker kind".to_string());
+            }
+            if config.routing.listen.is_some() {
+                result.add_warning("routing.listen is ignored for worker kind".to_string());
             }
         }
         _ => {
@@ -210,6 +255,37 @@ pub fn validate_repo_config(config: &RepoConfig, base_dir: &Path) -> ValidationR
         && let Err(e) = crate::config::validate_pre_swap_hook(hook)
     {
         result.add_error(ValidationError::HookValidationError {
+            message: e.to_string(),
+        });
+    }
+
+    // Validate optional exec-form [app].command.
+    if let Err(e) = crate::config::validate_app_command(config.app.command.as_deref()) {
+        result.add_error(ValidationError::CommandValidationError {
+            message: e.to_string(),
+        });
+    }
+
+    // Validate resource limits (defaults and preview).
+    if let Some(ref resources) = config.defaults.resources
+        && let Err(e) = crate::config::validate_resource_config(resources)
+    {
+        result.add_error(ValidationError::ResourceValidationError {
+            message: e.to_string(),
+        });
+    }
+    if let Some(ref preview) = config.preview
+        && let Some(ref resources) = preview.resources
+        && let Err(e) = crate::config::validate_resource_config(resources)
+    {
+        result.add_error(ValidationError::ResourceValidationError {
+            message: e.to_string(),
+        });
+    }
+
+    // Validate downward-only [security] hardening.
+    if let Err(e) = crate::config::validate_security_config(&config.security) {
+        result.add_error(ValidationError::SecurityValidationError {
             message: e.to_string(),
         });
     }
@@ -286,12 +362,31 @@ fn validate_app_name(name: &str, result: &mut ValidationResult) {
 /// Validate repo-side routing configuration.
 ///
 /// Checks:
+/// - `domain` and `listen` are mutually exclusive.
+/// - `listen` addresses parse as loopback `SocketAddr` with non-zero port.
+/// - No duplicate `listen` addresses within `routing.routes`.
 /// - If `routes` is non-empty, each entry should have `port` or `container` (at least one).
 /// - If both `routes` and flat `port`/`container` are set, warn about ambiguity.
 fn validate_routing_config(
     routing: &crate::repo_config::RepoRoutingConfig,
     result: &mut ValidationResult,
 ) {
+    let flat_domain = routing.domain.as_deref().filter(|d| !d.is_empty());
+    if let Some(ref listen) = routing.listen {
+        if let Err(e) = crate::config::parse_loopback_listen_addr(listen) {
+            result.add_error(ValidationError::InvalidRouting {
+                message: e.to_string(),
+            });
+        }
+        if flat_domain.is_some() {
+            result.add_error(ValidationError::InvalidRouting {
+                message: "routing.domain and routing.listen are mutually exclusive — \
+                          set either domain or listen (or use [[routing.routes]])"
+                    .to_string(),
+            });
+        }
+    }
+
     if !routing.routes.is_empty() {
         // Multi-route mode
         if routing.port.is_some() || routing.container.is_some() {
@@ -301,6 +396,7 @@ fn validate_routing_config(
                     .to_string(),
             );
         }
+        let mut seen_listens = std::collections::HashSet::new();
         for (i, route) in routing.routes.iter().enumerate() {
             if route.port.is_none() && route.container.is_none() {
                 result.add_warning(format!(
@@ -308,6 +404,34 @@ fn validate_routing_config(
                          route may not be functional",
                     i
                 ));
+            }
+            let has_host = route.hostname.as_deref().is_some_and(|h| !h.is_empty());
+            if let Some(ref listen) = route.listen {
+                if has_host {
+                    result.add_error(ValidationError::InvalidRouting {
+                        message: format!(
+                            "routing.routes[{i}] sets both hostname and listen — \
+                             they are mutually exclusive"
+                        ),
+                    });
+                }
+                match crate::config::parse_loopback_listen_addr(listen) {
+                    Ok(addr) => {
+                        if !seen_listens.insert(addr) {
+                            result.add_error(ValidationError::InvalidRouting {
+                                message: format!(
+                                    "duplicate routing.listen address '{addr}' in routing.routes[{i}] — \
+                                     each loopback route must use a distinct loopback address:port"
+                                ),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        result.add_error(ValidationError::InvalidRouting {
+                            message: e.to_string(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -1696,5 +1820,139 @@ env_from_secrets = { "1INVALID" = "MIGRATION_DATABASE_URL" }
                 .iter()
                 .any(|e| matches!(e, ValidationError::HookValidationError { .. }))
         );
+    }
+
+    #[test]
+    fn validate_routing_listen_valid_and_invalid() {
+        let temp = TempDir::new().unwrap();
+
+        let valid = r#"
+[app]
+name = "myapp"
+
+[routing]
+listen = "127.0.0.1:14889"
+port = 3000
+"#;
+        let (_, res) = parse_and_validate(valid, temp.path(), false);
+        assert!(res.is_valid(), "errors: {:?}", res.errors);
+
+        let non_loopback = r#"
+[app]
+name = "myapp"
+
+[routing]
+listen = "0.0.0.0:14889"
+port = 3000
+"#;
+        let (_, res) = parse_and_validate(non_loopback, temp.path(), false);
+        assert!(!res.is_valid(), "0.0.0.0 must be rejected");
+        assert!(
+            res.errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::InvalidRouting { .. }))
+        );
+
+        let both = r#"
+[app]
+name = "myapp"
+
+[routing]
+domain = "app.example.com"
+listen = "127.0.0.1:14889"
+port = 3000
+"#;
+        let (_, res) = parse_and_validate(both, temp.path(), false);
+        assert!(!res.is_valid(), "domain + listen must be rejected");
+
+        let dup_routes = r#"
+[app]
+name = "myapp"
+
+[[routing.routes]]
+listen = "127.0.0.1:14889"
+port = 3000
+
+[[routing.routes]]
+listen = "127.0.0.1:14889"
+port = 3001
+"#;
+        let (_, res) = parse_and_validate(dup_routes, temp.path(), false);
+        assert!(
+            !res.is_valid(),
+            "duplicate listen in routes must be rejected"
+        );
+    }
+
+    #[test]
+    fn validate_security_pids_limit_and_command_errors() {
+        let temp = TempDir::new().unwrap();
+        let bad_toml = r#"
+[app]
+name = "myapp"
+command = []
+
+[defaults.resources]
+pids_limit = 0
+
+[security]
+user = "bad user"
+cap_drop = ["all"]
+tmpfs = ["relative/path"]
+"#;
+        let (_, result) = parse_and_validate(bad_toml, temp.path(), false);
+        assert!(!result.is_valid());
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::CommandValidationError { .. })),
+            "expected CommandValidationError: {:?}",
+            result.errors
+        );
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::ResourceValidationError { .. })),
+            "expected ResourceValidationError: {:?}",
+            result.errors
+        );
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::SecurityValidationError { .. })),
+            "expected SecurityValidationError: {:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn validate_pod_kind_warns_on_container_only_hardening_fields() {
+        let temp = TempDir::new().unwrap();
+        fs::write(
+            temp.path().join("pod.yaml"),
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: myapp\nspec:\n  containers:\n    - name: web\n      image: myapp:v1\n",
+        )
+        .unwrap();
+        let toml = r#"
+[app]
+name = "myapp"
+kind = "pod"
+manifest = "pod.yaml"
+command = ["node", "server.js"]
+
+[defaults.resources]
+pids_limit = 64
+
+[security]
+read_only = true
+"#;
+        let (_, result) = parse_and_validate(toml, temp.path(), false);
+        assert!(result.is_valid(), "errors: {:?}", result.errors);
+        assert!(result.warnings.iter().any(|w| w.contains("[security]")));
+        assert!(result.warnings.iter().any(|w| w.contains("app.command")));
+        assert!(result.warnings.iter().any(|w| w.contains("pids_limit")));
     }
 }

@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-25
+
+### Added
+
+- **Container controls (#74, Brandon Cook).** Docker and Podman apps can set
+  `[app].command` as an argument array and limit the number of processes with
+  `pids_limit`. The optional `[security]` section supports a non-root user,
+  a read-only root filesystem, `no_new_privileges`, dropped capabilities,
+  and tmpfs mounts. These controls also apply to preview containers.
+- **Loopback HTTP routing (#75, Brandon Cook).** Set `routing.listen` to an
+  address such as `127.0.0.1:14889` to serve an app through Caddy without a
+  public domain. Individual `[[routing.routes]]` entries also accept `listen`.
+  Listeners require a unique IPv4 or IPv6 loopback address and port, and
+  cannot share a route with a hostname or TLS settings.
+
+### Changed
+
+- **Container restarts (#74, Brandon Cook).** Newly created app containers
+  use the `unless-stopped` restart policy. Preview containers use `no`
+  because Slip manages their expiry.
+
+### Fixed
+
+- Test the same conditional Caddy configuration writes in the Podman
+  deployment contract that Slip uses in production.
+- Reject workers that restart during startup before replacing the previous worker.
+- Preserve memory and CPU limits when `slip apply` updates older servers.
+- Use the previous image’s configuration during recreate fallback.
+- Honor Podman tmpfs ownership when both IDs match the configured container user.
+- Prevented Caddy route ID collisions between loopback listeners and apps
+  whose names start with `listen-` (#75).
+- Made listener swaps and removals atomic per app, preserving concurrent
+  Caddy edits. Switching to loopback now fails if Slip cannot remove the
+  public route (#75).
+
 ## [0.2.1] - 2026-12-25
 
 - Keep the replacement running if the deploy deadline passes while draining

@@ -1272,9 +1272,7 @@ pub enum ServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ResourceConfig;
     use crate::error::RuntimeError;
-    use crate::merge::MergedVolume;
     use crate::runtime::{ContainerInfo, LogStreamItem, RegistryCredentials};
 
     /// Minimal fake runtime for testing ProviderContext construction.
@@ -1303,14 +1301,7 @@ mod tests {
         }
         fn create_and_start<'a>(
             &'a self,
-            _app: &'a str,
-            _img: &'a str,
-            _tag: &'a str,
-            _port: u16,
-            _env: Vec<String>,
-            _net: &'a str,
-            _res: &'a ResourceConfig,
-            _vol: &'a [MergedVolume],
+            _opts: crate::runtime::ContainerStartOptions<'a>,
         ) -> Pin<Box<dyn Future<Output = Result<(String, u16), RuntimeError>> + Send + 'a>>
         {
             Box::pin(async { Err(RuntimeError::Unsupported("fake".into())) })

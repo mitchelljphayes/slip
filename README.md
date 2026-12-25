@@ -213,6 +213,42 @@ path = "/health"
 strategy = "blue-green"
 ```
 
+### Private listener behind another proxy
+
+If an existing proxy handles TLS and access control, point it at a stable local
+address instead of the container's changing host port. In the app's `slip.toml`:
+
+```toml
+[routing]
+listen = "127.0.0.1:14889"
+port = 3000
+```
+
+Caddy serves plain HTTP on the loopback address. The listener has no built-in
+authentication. Use `listen` instead of `domain` and omit `tls` on this route.
+For multiple routes, give each listener its own address and port.
+
+### Container settings
+
+For an image that supports running without root and writing only to `/tmp`:
+
+```toml
+[security]
+user = "1000:1000"
+read_only = true
+no_new_privileges = true
+cap_drop = ["ALL"]
+tmpfs = ["/tmp:rw,nosuid,nodev,size=64m"]
+
+[defaults.resources]
+pids_limit = 128
+```
+
+These settings apply to application and preview containers. Configure pod
+members in their manifest instead. To override the image's default command,
+set `command = ["node", "server.js"]` in `[app]`. Newly created production
+containers use `unless-stopped`; previews do not restart automatically.
+
 ### Worker (non-HTTP, e.g. a single-writer service)
 
 The repo's `slip.toml` declares `kind = "worker"`. No domain, no port, health = container running. Pair with `strategy = "recreate"` for single-writer state.

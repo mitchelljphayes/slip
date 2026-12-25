@@ -11,7 +11,7 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::caddy::{CaddyClient, Route, RouteInfo};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, RouteEntry, parse_loopback_listen_addr};
 use crate::deploy::{AppRuntimeState, AppStatus, RouteState};
 use crate::error::{CaddyError, RuntimeError};
 use crate::preview::{PersistedPreviewState, PreviewState};
@@ -61,7 +61,10 @@ pub struct PersistedAppState {
 /// Persisted route state for a single route.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedRouteState {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
     pub port: u16,
 }
 
@@ -78,6 +81,7 @@ impl From<&AppRuntimeState> for PersistedAppState {
                 .iter()
                 .map(|r| PersistedRouteState {
                     hostname: r.hostname.clone(),
+                    listen: r.listen.clone(),
                     port: r.port,
                 })
                 .collect(),
@@ -115,6 +119,7 @@ impl From<PersistedAppState> for AppRuntimeState {
                 .into_iter()
                 .map(|r| RouteState {
                     hostname: r.hostname,
+                    listen: r.listen,
                     port: r.port,
                 })
                 .collect(),
@@ -298,6 +303,21 @@ pub async fn verify_containers(
     states
 }
 
+fn matches_target(route: &RouteState, entry: &RouteEntry) -> bool {
+    match (&route.listen, &entry.listen) {
+        (Some(saved), Some(configured)) => {
+            route.hostname.is_empty()
+                && entry.hostname.is_none()
+                && parse_loopback_listen_addr(saved)
+                    .is_ok_and(|addr| parse_loopback_listen_addr(configured).ok() == Some(addr))
+        }
+        (None, None) => {
+            !route.hostname.is_empty() && entry.hostname.as_deref() == Some(route.hostname.as_str())
+        }
+        _ => false,
+    }
+}
+
 /// Boot only. Never use the recovery policy in periodic reconciliation.
 pub async fn verify_startup(
     runtime: &dyn RuntimeBackend,
@@ -312,6 +332,18 @@ pub async fn verify_startup(
             state.status = AppStatus::Failed;
             continue;
         };
+        // Never republish a stale public hostname after switching to loopback.
+        let targets = config.routing.effective_routes();
+        if targets.iter().any(|entry| entry.listen.is_some())
+            && state
+                .current_routes
+                .iter()
+                .any(|route| !targets.iter().any(|entry| matches_target(route, entry)))
+        {
+            tracing::warn!(%app, "saved routes disagree with listener configuration; skipping recovery");
+            state.status = AppStatus::Failed;
+            continue;
+        }
         let changed = verify_app(runtime, app, state, Some(config), recover_stopped).await;
         if changed && let Err(error) = save_app_state(dir, app, state) {
             tracing::error!(%app, %error, "could not persist verified port changes");
@@ -409,7 +441,7 @@ async fn inspect_deployment(
     }
 }
 
-/// Validate every member and resolve bindings in persisted hostname order.
+/// Validate every member and resolve bindings in persisted route order.
 /// Publish the new ports only once every lookup has succeeded.
 async fn inspect_pod(
     runtime: &dyn RuntimeBackend,
@@ -486,7 +518,7 @@ async fn inspect_pod(
             .ok_or_else(invalid)?;
         let mut matches = configured
             .iter()
-            .filter(|entry| route.is_none_or(|r| r.hostname == entry.hostname));
+            .filter(|entry| route.is_none_or(|r| matches_target(r, entry)));
         let requested = matches.next().and_then(|r| r.port);
         if matches.next().is_some() {
             return Err(invalid());
@@ -562,38 +594,14 @@ pub async fn reconcile_routes(
     states: &HashMap<String, AppRuntimeState>,
     app_configs: &HashMap<String, AppConfig>,
 ) -> Result<(), CaddyError> {
-    let routes: Vec<RouteInfo> = states
-        .iter()
-        .filter_map(|(app_name, state)| {
-            if state.status != AppStatus::Running {
-                return None;
-            }
-            // Use current_routes if available, otherwise fall back to single port
-            let route_infos: Vec<RouteInfo> = if !state.current_routes.is_empty() {
-                state
-                    .current_routes
-                    .iter()
-                    .map(|r| RouteInfo {
-                        app_name: app_name.clone(),
-                        domain: r.hostname.clone(),
-                        port: r.port,
-                    })
-                    .collect()
-            } else {
-                let port = state.current_port?;
-                let Some(config) = app_configs.get(app_name) else {
-                    tracing::warn!(app = %app_name, "no config found for running app, skipping route reconciliation");
-                    return None;
-                };
-                vec![RouteInfo {
-                    app_name: app_name.clone(),
-                    domain: config.routing.domain.clone().unwrap_or_default(),
-                    port,
-                }]
-            };
-            Some(route_infos)
+    let routes: Vec<RouteInfo> = crate::reconcile::collect_running_app_routes(states, app_configs)
+        .into_iter()
+        .map(|(app_name, _idx, r)| RouteInfo {
+            app_name,
+            domain: r.hostname,
+            listen: r.listen,
+            port: r.port,
         })
-        .flatten()
         .collect();
 
     if routes.is_empty() {
@@ -637,6 +645,7 @@ pub async fn reconcile_preview_routes(
             Some(RouteInfo {
                 app_name: preview_app_name,
                 domain,
+                listen: None,
                 port,
             })
         })
@@ -664,10 +673,7 @@ pub async fn reconcile_preview_routes(
             app = %route.app_name,
             route_id = %route_id,
         );
-        let r = vec![Route {
-            hostname: route.domain.clone(),
-            port: route.port,
-        }];
+        let r = vec![Route::hostname(route.domain.clone(), route.port)];
         if let Err(e) = caddy.set_routes(&route.app_name, &r).await {
             tracing::warn!(
                 app = %route.app_name,
@@ -873,6 +879,7 @@ mod tests {
         state.current_routes = ["one.example.org", "two.example.org"]
             .map(|hostname| RouteState {
                 hostname: hostname.into(),
+                listen: None,
                 port: 54321,
             })
             .into();
@@ -1127,7 +1134,8 @@ esac
         let routing = &mut apps.get_mut("myapp").unwrap().routing;
         routing.routes = [("two.example.org", 9000), ("one.example.org", 8080)]
             .map(|(hostname, port)| crate::RouteEntry {
-                hostname: hostname.into(),
+                hostname: Some(hostname.into()),
+                listen: None,
                 port: Some(port),
                 tls: None,
             })
@@ -1149,6 +1157,40 @@ esac
                 assert_eq!(result.current_routes[1].port, 54322);
             }
         }
+        let routing = &mut apps.get_mut("myapp").unwrap().routing;
+        routing.domain = None;
+        for (entry, addr) in routing
+            .routes
+            .iter_mut()
+            .zip(["[::1]:9001", "127.0.0.1:8001"])
+        {
+            entry.hostname = None;
+            entry.listen = Some(addr.into());
+        }
+        let mut stale = HashMap::from([("myapp".into(), pod.clone())]);
+        verify_startup(&runtime, &mut stale, &apps, dir.path(), true).await;
+        assert_eq!(stale["myapp"].status, AppStatus::Failed);
+        assert!(crate::reconcile::collect_running_app_routes(&stale, &apps).is_empty());
+
+        for (route, addr) in pod
+            .current_routes
+            .iter_mut()
+            .zip(["127.0.0.1:8001", "[0:0:0:0:0:0:0:1]:9001"])
+        {
+            route.hostname.clear();
+            route.listen = Some(addr.into());
+        }
+        let mut states = HashMap::from([("myapp".into(), pod)]);
+        verify_startup(&runtime, &mut states, &apps, dir.path(), true).await;
+        let routes = crate::reconcile::collect_running_app_routes(&states, &apps);
+        assert_eq!(routes.len(), 2);
+        assert!(
+            routes
+                .iter()
+                .all(|(_, _, r)| r.hostname.is_empty() && r.listen.is_some())
+        );
+        assert_eq!(routes[0].2.port, 51111);
+        assert_eq!(routes[1].2.port, 52222);
         assert_eq!(starts.load(Ordering::SeqCst), 0);
     }
 
@@ -1334,11 +1376,14 @@ esac
             needs: Default::default(),
             name: "myapp".to_string(),
             image: "ghcr.io/org/myapp".to_string(),
+            command: None,
             domain: "myapp.example.com".to_string(),
+            listen: None,
             port: 8080,
             secret: None,
             env: HM::new(),
             resources: crate::config::ResourceConfig::default(),
+            security: Default::default(),
             network: crate::config::NetworkConfig::default(),
             health: crate::config::HealthConfig::default(),
             deploy: crate::config::DeployConfig::default(),
@@ -1408,101 +1453,7 @@ esac
 
     /// Helper to start a mock Caddy server for testing reconcile_routes.
     /// Returns (port, mock_state) where mock_state tracks the routes.
-    async fn start_mock_caddy_for_reconcile() -> (
-        u16,
-        std::sync::Arc<tokio::sync::Mutex<HashMap<String, serde_json::Value>>>,
-    ) {
-        use axum::{
-            Router,
-            extract::State,
-            http::StatusCode,
-            routing::{get, post},
-        };
-
-        type MockState = std::sync::Arc<tokio::sync::Mutex<HashMap<String, serde_json::Value>>>;
-
-        async fn mock_get_server(State(s): State<MockState>) -> StatusCode {
-            let map = s.lock().await;
-            if map.contains_key("__server__") {
-                StatusCode::OK
-            } else {
-                StatusCode::NOT_FOUND
-            }
-        }
-
-        async fn mock_create_server(
-            State(s): State<MockState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let mut map = s.lock().await;
-            map.insert("__server__".to_string(), body);
-            StatusCode::OK
-        }
-
-        async fn mock_add_route(
-            State(s): State<MockState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            let id = body
-                .get("@id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("__unknown__")
-                .to_string();
-            let mut map = s.lock().await;
-            map.insert(id, body);
-            StatusCode::OK
-        }
-
-        async fn mock_get_config(
-            State(s): State<MockState>,
-        ) -> (StatusCode, axum::Json<serde_json::Value>) {
-            let map = s.lock().await;
-            if let Some(server) = map.get("__server__") {
-                (
-                    StatusCode::OK,
-                    axum::Json(serde_json::json!({
-                        "apps": {"http": {"servers": {"slip": server}}}
-                    })),
-                )
-            } else {
-                (
-                    StatusCode::OK,
-                    axum::Json(serde_json::json!({"admin": {"listen": "localhost:2019"}})),
-                )
-            }
-        }
-
-        async fn mock_load_config(
-            State(s): State<MockState>,
-            axum::Json(body): axum::Json<serde_json::Value>,
-        ) -> StatusCode {
-            if let Some(server) = body.pointer("/apps/http/servers/slip") {
-                s.lock()
-                    .await
-                    .insert("__server__".to_string(), server.clone());
-            }
-            StatusCode::OK
-        }
-
-        let state: MockState = std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let app = Router::new()
-            .route("/config/", get(mock_get_config))
-            .route("/load", post(mock_load_config))
-            .route(
-                "/config/apps/http/servers/slip",
-                get(mock_get_server).post(mock_create_server),
-            )
-            .route(
-                "/config/apps/http/servers/slip/routes",
-                post(mock_add_route),
-            )
-            .with_state(state.clone());
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (port, state)
-    }
+    use crate::caddy::tests::start_mock_caddy as start_mock_caddy_for_reconcile;
 
     #[tokio::test]
     async fn test_reconcile_routes_skips_non_running_apps() {
@@ -1521,9 +1472,11 @@ esac
                     name: "app1".to_string(),
                     image: "nginx".to_string(),
                     secret: None,
+                    command: None,
                 },
                 routing: crate::config::RoutingConfig {
                     domain: Some("app1.example.com".to_string()),
+                    listen: None,
                     port: Some(80),
                     routes: vec![],
                     tls: None,
@@ -1532,6 +1485,7 @@ esac
                 deploy: crate::config::DeployConfig::default(),
                 network: crate::config::NetworkConfig::default(),
                 resources: crate::config::ResourceConfig::default(),
+                security: Default::default(),
                 env: HashMap::new(),
                 env_file: None,
                 preview: None,
@@ -1604,9 +1558,11 @@ esac
                     name: "app1".to_string(),
                     image: "nginx".to_string(),
                     secret: None,
+                    command: None,
                 },
                 routing: crate::config::RoutingConfig {
                     domain: Some("app1.example.com".to_string()),
+                    listen: None,
                     port: Some(80),
                     routes: vec![],
                     tls: None,
@@ -1615,6 +1571,7 @@ esac
                 deploy: crate::config::DeployConfig::default(),
                 network: crate::config::NetworkConfig::default(),
                 resources: crate::config::ResourceConfig::default(),
+                security: Default::default(),
                 env: HashMap::new(),
                 env_file: None,
                 preview: None,
@@ -1894,5 +1851,45 @@ esac
         // Should succeed with no routes to reconcile.
         let result = reconcile_preview_routes(&caddy, &preview_states).await;
         assert!(result.is_ok(), "empty reconcile should succeed");
+    }
+
+    #[test]
+    fn test_persisted_state_backward_compat_without_listen_and_round_trip_with_listen() {
+        // Legacy state JSON without `listen` field must deserialize cleanly.
+        let legacy_json = r#"{
+            "current_tag": "v1.0.0",
+            "previous_tag": null,
+            "current_container_id": "cid-old",
+            "current_port": 54321,
+            "current_routes": [
+                { "hostname": "legacy.example.com", "port": 54321 }
+            ],
+            "deployed_at": null
+        }"#;
+        let persisted: PersistedAppState =
+            serde_json::from_str(legacy_json).expect("legacy JSON should deserialize");
+        let runtime = AppRuntimeState::from(persisted);
+        assert_eq!(runtime.current_routes.len(), 1);
+        assert_eq!(runtime.current_routes[0].hostname, "legacy.example.com");
+        assert!(runtime.current_routes[0].listen.is_none());
+        assert_eq!(runtime.current_routes[0].port, 54321);
+
+        // Round-trip loopback listen route state.
+        let dir = TempDir::new().unwrap();
+        let mut loopback_state = sample_state();
+        loopback_state.current_routes = vec![RouteState {
+            hostname: String::new(),
+            listen: Some("127.0.0.1:14889".to_string()),
+            port: 54321,
+        }];
+        save_app_state(dir.path(), "loopapp", &loopback_state).unwrap();
+        let loaded = load_app_states(dir.path()).unwrap();
+        let restored = &loaded["loopapp"];
+        assert_eq!(restored.current_routes.len(), 1);
+        assert_eq!(
+            restored.current_routes[0].listen.as_deref(),
+            Some("127.0.0.1:14889")
+        );
+        assert_eq!(restored.current_routes[0].port, 54321);
     }
 }
