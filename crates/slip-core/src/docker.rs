@@ -759,6 +759,17 @@ impl RuntimeBackend for DockerClient {
         })
     }
 
+    fn inspect_app<'a>(
+        &'a self,
+        id: &'a str,
+        app: &'a str,
+        tag: &'a str,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<crate::runtime::AppInspection, RuntimeError>> + Send + 'a>,
+    > {
+        Box::pin(inspect_app_bollard(&self.docker, id, app, tag, false))
+    }
+
     fn container_is_running<'a>(
         &'a self,
         container_id: &'a str,
@@ -1756,6 +1767,79 @@ pub(crate) fn extract_host_port(
     host_port_str
         .parse::<u16>()
         .map_err(|_| DockerError::NoPortAssigned)
+}
+
+pub(crate) async fn inspect_app_bollard(
+    client: &Docker,
+    id: &str,
+    app: &str,
+    tag: &str,
+    podman: bool,
+) -> Result<crate::runtime::AppInspection, RuntimeError> {
+    use crate::runtime::AppInspection;
+    use bollard::models::ContainerStateStatusEnum::{CREATED, EXITED, RUNNING};
+
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || tag.is_empty() {
+        return Err(RuntimeError::ContainerError(
+            "invalid deployment identity".into(),
+        ));
+    }
+    let info = match client.inspect_container(id, None).await {
+        Ok(info) => info,
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => return Ok(AppInspection::Missing),
+        Err(e) => return Err(RuntimeError::ContainerError(e.to_string())),
+    };
+    let labels = info.config.and_then(|c| c.labels).unwrap_or_default();
+    if info.id.as_deref() != Some(id)
+        || labels.get("slip.managed").map(String::as_str) != Some("true")
+        || labels.get("slip.app").map(String::as_str) != Some(app)
+        || labels.get("slip.tag").map(String::as_str) != Some(tag)
+        || labels.contains_key("slip.hook")
+    {
+        return Err(RuntimeError::ContainerError(
+            "deployment ownership mismatch".into(),
+        ));
+    }
+    let state = info.state.unwrap_or_default();
+    match (state.status, state.running) {
+        (Some(EXITED), Some(false)) => Ok(AppInspection::Stopped),
+        // After a reboot Podman may reset previously running containers to
+        // created. A never-started container has a missing or zero StartedAt.
+        (Some(CREATED), Some(false))
+            if podman
+                && state
+                    .started_at
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|t| t.timestamp() > 0 && t <= chrono::Utc::now()) =>
+        {
+            Ok(AppInspection::Stopped)
+        }
+        (Some(RUNNING), Some(true)) => {
+            // The effective container port may have come from the image's slip.toml.
+            let ports = info
+                .network_settings
+                .and_then(|n| n.ports)
+                .unwrap_or_default();
+            let mut bindings = ports
+                .into_iter()
+                .filter(|(key, _)| key.ends_with("/tcp"))
+                .flat_map(|(_, values)| values.unwrap_or_default());
+            let port = match (bindings.next(), bindings.next()) {
+                (Some(binding), None) if binding.host_ip.as_deref() == Some("127.0.0.1") => binding
+                    .host_port
+                    .and_then(|p| p.parse().ok())
+                    .filter(|p| *p != 0),
+                _ => None,
+            };
+            Ok(AppInspection::Running(port))
+        }
+        _ => Err(RuntimeError::ContainerError(
+            "unavailable or unknown container state".into(),
+        )),
+    }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────

@@ -1,9 +1,7 @@
-# Field Report: Deploying poi-australia via slip
+# Field Report: Deploying a database-backed web app with slip
 
-A first-hand account of taking a real, non-trivial app (Next.js 15 + Payload CMS 3)
-from zero to production on slip, written to feed the slip roadmap. Covers what slip
-does today (as observed), the hard edges hit along the way, and the gap between the
-current experience and the target UX.
+These historical observations informed the slip roadmap. For current setup
+instructions, see [Getting started](getting-started.md).
 
 **Target UX we're aiming for** (the yardstick this report measures against):
 > SSH into box → install slip → generate an admin key. Then on your local machine:
@@ -12,17 +10,12 @@ current experience and the target UX.
 
 ---
 
-## 1. What was deployed (the test case)
+## 1. Deployment scenario
 
-- **App**: `poi-australia` — Next.js 15 (`output: standalone`) + Payload CMS 3.76, pnpm.
-- **Host**: "Arrakeen" — Ubuntu 24.04, single VPS, **rootful Podman** (slip `backend = "podman"`), Caddy (admin API mode), UFW enabled.
-- **Supporting services**: Postgres 17 + Garage (S3-compatible) as a separate `podman compose` stack joined to slip's `slip` network.
-- **Registry**: private GHCR image.
-- **Deploy trigger**: eventually a GitHub Actions webhook over Tailscale to a tailnet-only `deploy.mjph.dev`.
-
-This exercised nearly every slip surface: single-container app, blue-green, secrets,
-private registry pull, the `slip` network + external services, Caddy routing + TLS,
-and the deploy webhook.
+A CI webhook triggers a blue-green deployment from a private registry. The
+web app needs database and object storage access on the `slip` network.
+The deployment exercises secret injection, Caddy routing and TLS, and
+readiness checks before the traffic switch.
 
 ---
 
@@ -37,7 +30,7 @@ Documenting what I actually saw, so the roadmap starts from a shared picture:
 - **Caddy**: slipd manages routes via Caddy's admin API (`localhost:2019`). Routes are tagged `@id = slip-<app>-<n>` and reconciled on daemon startup.
 - **Deploy flow**: `POST /v1/deploy {"app","tag"}` + `X-Slip-Signature: sha256=<hmac>` → pull image → inject secrets as env → create container → health-check the configured path → swap the Caddy route → drain/stop old.
 - **Strategies**: `blue-green` and `recreate`.
-- **Container naming**: `slip-<app>-<tag>-<ulid>`, and the **tag segment is truncated** (e.g. `slip-poi-manual-20260-01KWN12E` for tag `manual-20260704-081628`).
+- **Container naming**: `slip-<app>-<tag>-<ulid>`. The tag segment is truncated.
 - **Secrets**: `slip secrets set|list|rm <app> KEY=VALUE --token <global>` — injected as env at deploy.
 
 ---
@@ -48,10 +41,9 @@ Severity: 🔴 blocker / confusing enough to cause a wrong turn · 🟠 real fri
 
 ### 🔴 3.1 Webhook auth uses the GLOBAL secret, not per-app — directly blocks the target UX
 The docs (getting-started §6) say a per-app `SLIP_SECRET` "overrides" the global
-`[auth].secret` for webhook signing. **Empirically it does not.** I set a per-app
-`SLIP_SECRET` for `poi`, signed the webhook with it → `401 invalid signature`. Signed
-the same payload with the **global** `[auth].secret` → accepted. The existing `quack`
-app had no per-app `SLIP_SECRET` at all — it uses the global one.
+`[auth].secret` for webhook signing. In testing, signing with the app's
+`SLIP_SECRET` returned `401 invalid signature`. Signing the same payload
+with the global `[auth].secret` succeeded.
 
 **Impact**: The target UX ("generate a per-app deploy key to add to CI") is impossible
 today. Every app's CI must hold the **global** deploy secret — a "deploy anything on the
@@ -75,8 +67,8 @@ do the file-copy thing and create drift.
 a CLI/CI command applies it via the API; the file on the host stops being the source of truth.
 
 ### 🔴 3.3 New app config isn't live without a `slipd` restart
-After dropping `/etc/slip/apps/poi.toml`, `slip secrets set poi ...` failed with
-`app 'poi' not found` until I `systemctl restart slipd`. The daemon only loads app configs
+After adding `/etc/slip/apps/myapp.toml`, `slip secrets set myapp ...` failed with
+`app 'myapp' not found` until `systemctl restart slipd`. The daemon only loads app configs
 at startup — there's no hot-reload of the apps dir, and I found no `slip apps create` that
 registers an app at runtime.
 
@@ -99,16 +91,13 @@ survive, but that's undocumented and unguaranteed).
 (or config in `slip.toml`) that creates and maintains the route, including the TLS story below.
 
 ### 🟠 3.5 TLS for internal/tailnet endpoints isn't handled
-`deploy.mjph.dev` resolves to a **tailnet IP** (Tailscale, non-public). Caddy (driven by
-slip's automatic HTTPS) kept trying public Let's Encrypt HTTP-01, which can't validate a
-non-public IP → endless failures. I had to explicitly add a `tls` automation policy with
-the **internal** (self-signed) issuer for that host; CI then uses `curl --insecure` over
-the encrypted tailnet.
+When `deploy.example.com` resolves only to a private address, Let's Encrypt
+cannot reach it for HTTP-01 validation. An internal issuer requires a TLS
+automation policy on the server and trust in the issuing CA on the CI runner.
 
 **Direction**: slip should recognize internal/tailnet hostnames (or a per-route flag) and
-use the internal CA automatically — or support DNS-01. Relatedly, non-public TLDs like the
-existing `*.arrakeen.test` apps spam the logs with LE `invalid public suffix` errors; slip
-should use the internal CA for those automatically.
+use the internal CA automatically — or support DNS-01. Names under `.test`
+require an internal CA to avoid `invalid public suffix` errors.
 
 ### 🟠 3.6 Stuck/staging ACME state was confusing
 Caddy had a **staging** ACME account from slip's earlier testing. When the real domain went
@@ -127,7 +116,7 @@ healthy — but what counts as "healthy" (2xx only? 3xx? a configurable expected
 documented.
 
 **Impact**: With migrate-on-boot apps, a naive `/` check can swap traffic before the app is
-truly ready. We worked around it app-side (a readiness path + Payload init at boot).
+truly ready. A readiness endpoint can check database initialization at boot.
 
 **Direction**: Support a configurable expected status / readiness semantics, document what
 counts as healthy, and encourage a real readiness endpoint. Consider a `[health] expect_status`
@@ -136,7 +125,7 @@ and/or `ready` vs `live` distinction.
 ### 🟠 3.8 Container-name↔service DNS silently broken behind UFW
 `network-coexistence.md` promises apps resolve `postgres:5432` / `garage:3900` by name on the
 `slip` network. On this UFW host it **silently failed** (`getaddrinfo EAI_AGAIN`): UFW's
-default-drop `INPUT` chain blocked container→gateway DNS to aardvark on `10.89.0.1:53`. I had
+default-drop `INPUT` chain blocked container→gateway DNS to aardvark on port 53. I had
 to `ufw allow in on <bridge> to any port 53`. Also hit a **stale aardvark-dns** process once
 that needed a kill/restart before it served the current network.
 
@@ -147,10 +136,10 @@ costs an hour of debugging. It affects *every* app that talks to a supporting se
 the installer should add the UFW allow rule for slip's bridge. Detect/repair stale aardvark.
 
 ### 🟠 3.9 No lifecycle hooks (pre/post-deploy, one-shot jobs)
-Apps that need a migration/seed step before serving have nowhere to put it. We solved
-poi's schema via Payload's own `prodMigrations` (runs in-container on boot) + a Postgres
-advisory-lock entrypoint to serialize blue-green boots + health-gating. That's a lot of
-app-side machinery to compensate for a missing platform primitive.
+Apps that run migrations at boot need to serialize concurrent migrations
+during blue-green deployments. A Postgres advisory lock can coordinate the
+containers, and a readiness check can keep traffic off the new version
+until migrations finish.
 
 **Direction**: a slip-native **pre-swap hook / one-shot job** ("run this container/command to
 completion; only swap if it exits 0") would generalize migrations, seeds, cache warms, etc.
@@ -225,9 +214,3 @@ A `slip services` scaffold or doc would save the next person the trial-and-error
 - **Route reconciliation by `@id`** meant my hand-added webhook route survived restarts — good instinct; just make it a first-class feature instead of an accident.
 - **Secrets-as-env injection** is clean and the right default.
 - **SQLite deploy history** and the small daemon footprint (single-digit MB RSS) are great for a single-VPS tool.
-
----
-
-*Compiled from a full poi-australia production bring-up on Arrakeen. Happy to pair with the
-slip agent on any of these — several have obvious, small implementations (e.g. the UFW rule,
-internal-CA-for-internal-hosts, `--check` env handling) that would remove a lot of first-run pain.*

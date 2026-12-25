@@ -43,6 +43,21 @@ pub struct PodmanBackend {
 }
 
 impl PodmanBackend {
+    #[cfg(test)]
+    pub(crate) fn mock_http(url: &str) -> Self {
+        Self {
+            client: Docker::connect_with_http(url, 5, bollard::API_DEFAULT_VERSION).unwrap(),
+            podman_path: String::new(),
+            socket_path: String::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mock_cli(mut self, path: &Path) -> Self {
+        self.podman_path = path.display().to_string();
+        self
+    }
+
     /// Connect to the Podman socket.
     ///
     /// Tries these paths in order:
@@ -527,6 +542,23 @@ impl RuntimeBackend for PodmanBackend {
                 .map_err(|e| RuntimeError::ContainerError(e.to_string()))?;
             Ok(crate::docker::worker_started_cleanly(&info))
         })
+    }
+
+    fn inspect_app<'a>(
+        &'a self,
+        id: &'a str,
+        app: &'a str,
+        tag: &'a str,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<crate::runtime::AppInspection, RuntimeError>> + Send + 'a>,
+    > {
+        Box::pin(crate::docker::inspect_app_bollard(
+            &self.client,
+            id,
+            app,
+            tag,
+            true,
+        ))
     }
 
     fn container_is_running<'a>(
@@ -1506,8 +1538,8 @@ d53fabc12345
 abc123456789
 fff000111222
 ";
-        let info = parse_kube_play_output(output, "stat-stream-01abc").unwrap();
-        assert_eq!(info.name, "stat-stream-01abc");
+        let info = parse_kube_play_output(output, "demo-stream-01abc").unwrap();
+        assert_eq!(info.name, "demo-stream-01abc");
         assert_eq!(info.containers.len(), 3);
         assert_eq!(info.containers[0], "d53fabc12345");
         assert_eq!(info.containers[1], "abc123456789");

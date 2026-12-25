@@ -1,11 +1,7 @@
 # slip Hard Edges & Onboarding Friction — Field Report
 
-> Source: a real provisioning session on Arrakeen (Jul 2026) that stood up a
-> Garage S3 endpoint + Caddy DNS-01 TLS alongside a running slip install, and
-> in doing so hit every rough edge in slip's Caddy/TLS/onboarding story. This
-> is written for the **slip agent/roadmap** — to make the experience as simple
-> as "SSH in, install slip, generate admin key, locally init projects + per-app
-> deploy keys → config just works."
+> Historical roadmap notes (July 2026) on configuring Caddy, DNS-01 TLS
+> and a shared S3 endpoint alongside slip.
 >
 > Cross-reference: [`docs/getting-started.md`](getting-started.md) (current
 > happy path), [`docs/slip-design.md`](slip-design.md),
@@ -28,7 +24,7 @@ slip app key           # prints a per-app HMAC deploy key → paste into GH secr
 git push               # CI calls webhook → deploy just works
 ```
 
-**What actually happens today** (sourced from the Arrakeen session):
+**Observed onboarding steps:**
 
 1. `install.sh` is great (downloads binary, makes user, sets up dirs). ✅
 2. But then the user must **hand-write `/etc/slip/slip.toml`**, **hand-write a
@@ -103,19 +99,12 @@ The deploy webhook host (`deploy.example.com`) needs a TLS cert. slipd
 registers **no TLS automation policy** for it. So Caddy falls back to its
 default ACME issuer (HTTP-01 / TLS-ALPN-01 challenge).
 
-- **Public host on a public IP** → works (this is the getting-started
-  assumption, and why it worked for the original slip dev).
-- **Tailnet-only host** (grey-cloud DNS → `100.x` Tailscale CGNAT, the
-  documented security model in `slip-arrakeen-notes.md`) → Let's Encrypt
+- **Public host on a public IP** → works when the challenge port is reachable.
+- **Tailnet-only host** (DNS points to a Tailscale address) → Let’s Encrypt
   validators can't reach `100.x` → **Caddy fails to obtain a cert and aborts
   the TLS handshake** (`tlsv1 alert internal error`, `curl` shows
   `http_code=000`). The `--insecure` flag in the webhook caller can't help —
   the server kills the handshake before cert verification even happens.
-
-This is exactly the failure that blocked the steamtank pipeline's deploy
-trigger after the Arrakeen cutover. The webhook caller (CI) was using
-`--insecure`, which implies the endpoint was *meant* to serve a self-signed
-cert — but nothing in slip provisions one.
 
 ### What slip should do
 slipd should **provision a TLS cert for the webhook host by default**, with a
@@ -167,7 +156,7 @@ silently doesn't work without all five steps.
   error ("install a Caddy build with caddy-dns/cloudflare") instead of
   silently failing the challenge.
 - Optional: `slip init` could **install a Caddy build with the needed DNS
-  plugins** (download via the Caddy download API, like we did on Arrakeen) so
+  plugins** (download via the Caddy download API) so
   the user doesn't have to.
 - Optional: manage Caddy's env file (`/etc/caddy/env`) for DNS-provider
   tokens, the same way slip manages app secrets.
@@ -187,10 +176,9 @@ slipd doesn't watch for Caddy restarts. So:
   reverse proxy to a shared service like Garage, etc.) is also gone, and
   slipd never brings it back.
 
-On Arrakeen I had to write a `caddy-manual-routes.py` + oneshot systemd
-service (`PartOf=caddy.service slipd.service`) to re-apply the manual routes
-+ TLS policies after every restart. That script is the only thing keeping the
-S3 endpoint and deploy webhook alive across reboots.
+A temporary workaround is a oneshot systemd service
+(`PartOf=caddy.service slipd.service`) that reapplies manual routes and
+TLS policies after each restart.
 
 ### What slip should do
 - **Reconcile on a schedule / on Caddy reconnect**, not just at slipd start.
@@ -216,7 +204,7 @@ Support a `[[static_routes]]` (or `[[proxy]]`) section in `slip.toml` /
 app configs for non-app reverse proxies, with CORS + TLS handled by slip:
 ```toml
 [[static_routes]]
-host = "s3.steamtankcoffee.com.au"
+host = "s3.example.com"
 upstream = "127.0.0.1:3900"
 tls = "cloudflare-dns01"
 [static_routes.cors]
@@ -224,7 +212,7 @@ allow_origin = "*"
 allow_methods = ["GET", "HEAD", "OPTIONS"]
 expose_headers = ["ETag", "Accept-Ranges", "Content-Range", "Content-Length"]
 ```
-This would absorb the entire `caddy-manual-routes.py` workaround.
+This would remove the need for a separate route restoration script.
 
 ---
 
@@ -236,8 +224,7 @@ If Caddy's admin API is briefly busy (e.g. still loading the config slipd just
 `POST /load`ed), the PATCH fails with `error sending request for url
 (http://localhost:2019/id/slip-<app>-0)` and slipd logs
 `caddy route reconciliation failed on startup (non-fatal)` — leaving that
-app's route missing until the next slipd restart. I saw this intermittently
-for `smoke`/`quack`/`poi` across restarts on Arrakeen.
+app's route missing until the next slipd restart.
 
 ### What slip should do
 - Retry the per-route PATCH with backoff (it's idempotent).
@@ -289,8 +276,8 @@ After that, the user's only touch points are: `slip app init` per project,
 
 ## Smaller papercuts (sourced)
 
-- **`slip status` is "not yet implemented (Phase 2)"** — observed live on
-  Arrakeen. The README lists status as a feature; it isn't usable yet. Either
+- **`slip status` is "not yet implemented (Phase 2)"**.
+  The README lists status as a feature; it isn't usable yet. Either
   implement it or mark it WIP in the README.
 - **App config lives only server-side** (`/etc/slip/apps/<name>.toml`) while
   the image `kind`/pod manifest live repo-side — the split is documented but
@@ -320,10 +307,8 @@ After that, the user's only touch points are: `slip app init` per project,
 - **Route @id scheme `slip-<app>-<n>`** with `remove_routes` only deleting
   `slip-*` ids — non-slip routes *can* coexist safely; the problem is purely
   the server-name/listener conflict, not route ownership.
-- **Blue-green + drain + health checks** — the deploy mechanics themselves
-  worked flawlessly on Arrakeen (poi, quack, smoke all deploy fine). The
-  friction is entirely in the **bootstrap/onboarding/TLS** layer, not the
-  deploy engine.
+- **Blue-green deployments, draining and health checks** worked reliably
+  once bootstrap and TLS setup were complete.
 - **SQLite deploy history + secrets store with restrictive perms** — solid.
 
 ---
@@ -344,8 +329,3 @@ After that, the user's only touch points are: `slip app init` per project,
    Polish.
 7. **Detect missing Caddy DNS plugins / install a plugin-enabled Caddy**
    (hard edge 3's binary half). Nice-to-have.
-
-— *Field report from the Arrakeen Garage/S3 provisioning session.
-Supporting evidence + the `caddy-manual-routes.py` workaround that embodies
-these gaps lives in the infra repo at
-`.opencode/sessions/2025-07-04_steamtank-garage-provision/`.*

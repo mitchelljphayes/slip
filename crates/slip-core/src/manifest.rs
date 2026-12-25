@@ -20,11 +20,11 @@ use crate::merge::MergedVolume;
 
 /// Context for rendering a pod manifest.
 pub struct RenderContext {
-    /// The app name (e.g., `"stat-stream"`).
+    /// The app name (e.g., `"demo-stream"`).
     pub app_name: String,
     /// The image tag being deployed (e.g., `"abc123"`).
     pub tag: String,
-    /// The primary container image base (e.g., `"ghcr.io/org/stat-stream"`).
+    /// The primary container image base (e.g., `"ghcr.io/org/demo-stream"`).
     pub primary_image: String,
     /// Unique pod name suffix (lowercased ULID fragment, e.g., `"01abc"`).
     pub pod_suffix: String,
@@ -537,13 +537,13 @@ mod tests {
 apiVersion: v1
 kind: Pod
 metadata:
-  name: stat-stream
+  name: demo-stream
   labels:
-    app: stat-stream
+    app: demo-stream
 spec:
   containers:
     - name: web
-      image: ghcr.io/org/stat-stream:latest
+      image: ghcr.io/org/demo-stream:latest
       ports:
         - containerPort: 3000
           hostPort: 3000
@@ -559,9 +559,9 @@ spec:
 
     fn base_ctx() -> RenderContext {
         RenderContext {
-            app_name: "stat-stream".to_string(),
+            app_name: "demo-stream".to_string(),
             tag: "abc123".to_string(),
-            primary_image: "ghcr.io/org/stat-stream".to_string(),
+            primary_image: "ghcr.io/org/demo-stream".to_string(),
             pod_suffix: "01abc".to_string(),
             env_vars: vec![],
             image_overrides: HashMap::new(),
@@ -594,7 +594,7 @@ spec:
         let doc = parse_output(&yaml);
         assert_eq!(
             doc["metadata"]["name"].as_str().unwrap(),
-            "stat-stream-01abc"
+            "demo-stream-01abc"
         );
     }
 
@@ -611,7 +611,7 @@ spec:
             .unwrap();
         assert_eq!(
             web["image"].as_str().unwrap(),
-            "ghcr.io/org/stat-stream:abc123"
+            "ghcr.io/org/demo-stream:abc123"
         );
     }
 
@@ -784,7 +784,7 @@ spec:
         let doc = parse_output(&yaml);
         assert_eq!(
             doc["metadata"]["labels"]["app"].as_str().unwrap(),
-            "stat-stream"
+            "demo-stream"
         );
         assert_eq!(doc["apiVersion"].as_str().unwrap(), "v1");
         assert_eq!(doc["kind"].as_str().unwrap(), "Pod");
@@ -797,17 +797,17 @@ spec:
 apiVersion: v1
 kind: Pod
 metadata:
-  name: stat-stream
+  name: demo-stream
 spec:
   initContainers:
     - name: init-migrate
-      image: ghcr.io/org/stat-stream:latest
+      image: ghcr.io/org/demo-stream:latest
       ports:
         - containerPort: 8080
           hostPort: 8080
   containers:
     - name: web
-      image: ghcr.io/org/stat-stream:latest
+      image: ghcr.io/org/demo-stream:latest
       ports:
         - containerPort: 3000
           hostPort: 3000
@@ -840,7 +840,7 @@ spec:
         // init container image should also be updated (Phase 1 fix)
         assert_eq!(
             init_migrate["image"].as_str().unwrap(),
-            "ghcr.io/org/stat-stream:abc123",
+            "ghcr.io/org/demo-stream:abc123",
             "init container image should be updated by update_primary_image"
         );
     }

@@ -63,14 +63,14 @@ fn app_pod_fixture_parses() {
     let app: slip_core::AppConfig =
         toml::from_str(&raw).expect("app-pod.toml should parse as AppConfig");
 
-    assert_eq!(app.app.name, "statstream");
+    assert_eq!(app.app.name, "analytics");
     assert_eq!(app.deploy.strategy, "recreate");
     // Two routes (the `container` field is repo-config-only and silently ignored
     // by serde when parsing as AppConfig).
     assert_eq!(app.routing.routes.len(), 2);
     assert_eq!(
         app.routing.routes[0].hostname.as_deref(),
-        Some("statstream.yourdomain.com")
+        Some("analytics.example.com")
     );
     assert_eq!(
         app.routing.routes[1].hostname.as_deref(),
@@ -80,10 +80,10 @@ fn app_pod_fixture_parses() {
     assert_eq!(app.volumes.len(), 2);
     assert_eq!(
         app.volumes[0].host_path,
-        "/var/lib/slip/volumes/statstream/dagster-home"
+        "/var/lib/slip/volumes/analytics/dagster-home"
     );
     assert_eq!(
         app.volumes[1].host_path,
-        "/var/lib/slip/volumes/statstream/catalog"
+        "/var/lib/slip/volumes/analytics/catalog"
     );
 }

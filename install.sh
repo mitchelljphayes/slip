@@ -179,6 +179,22 @@ install_prebuilt() {
     info "Binaries installed to $PREFIX/bin/"
 }
 
+# Never recursively chown an existing installation: services and application
+# volumes may be owned by root or by the user inside a container.
+prepare_directories() {
+    local dir
+    for dir in "$CONFIG_DIR" "$CONFIG_DIR/apps" "$DATA_DIR" \
+        "$DATA_DIR/state" "$DATA_DIR/secrets" "$DATA_DIR/volumes"; do
+        if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+            error "Expected a directory, not a symlink or file: $dir"
+        fi
+        if [[ ! -d "$dir" ]]; then
+            mkdir -m 0700 "$dir"
+            chown "$SERVICE_USER:$SERVICE_USER" "$dir"
+        fi
+    done
+}
+
 # ── Test seam ──────────────────────────────────────────────────────────────
 # When sourced with SLIP_INSTALLER_MAIN=0, return before top-level argument
 # parsing so tests can invoke individual functions (install_prebuilt,
@@ -377,10 +393,7 @@ if [ "$OS" = "linux" ]; then
         fi
     done
 
-    # Create directories
-    mkdir -p "$CONFIG_DIR/apps"
-    mkdir -p "$DATA_DIR/state" "$DATA_DIR/secrets" "$DATA_DIR/volumes"
-    chown -R "$SERVICE_USER":"$SERVICE_USER" "$DATA_DIR" "$CONFIG_DIR"
+    prepare_directories
 else
     # Non-Linux hosts: ensure the prefix-relative config/data dirs exist so
     # slipd has somewhere to write when run with --prefix. Owned by the

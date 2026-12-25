@@ -689,10 +689,10 @@ port = 3000
     fn parse_repo_config_route_entry_kind_worker() {
         let toml = r#"
 [app]
-name = "stat-stream"
+name = "demo-stream"
 
 [[routing.routes]]
-hostname = "stat-stream.example.com"
+hostname = "demo-stream.example.com"
 port = 8000
 container = "web"
 kind = "http"
@@ -731,11 +731,11 @@ name = "myapp"
 
 [remote]
 server = "https://deploy.example.com"
-app = "poi"
+app = "web"
 "#;
         let cfg = parse_repo_config(toml.as_bytes()).unwrap();
         assert_eq!(cfg.remote.server, "https://deploy.example.com");
-        assert_eq!(cfg.remote.app, "poi");
+        assert_eq!(cfg.remote.app, "web");
     }
 
     #[test]

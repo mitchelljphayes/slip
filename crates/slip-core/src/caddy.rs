@@ -2267,17 +2267,17 @@ pub(crate) mod tests {
         let client = CaddyClient::new(format!("http://127.0.0.1:{port}"));
 
         client
-            .set_route("walden-api", "walden-api.example.com", 8080)
+            .set_route("demo-api", "demo-api.example.com", 8080)
             .await
             .expect("set_route should succeed");
 
         let map = state.lock().await;
         assert!(
-            map.contains_key("slip-walden-api-0"),
+            map.contains_key("slip-demo-api-0"),
             "route should have been stored"
         );
         assert_eq!(
-            map["slip-walden-api-0"]["@id"], "slip-walden-api-0",
+            map["slip-demo-api-0"]["@id"], "slip-demo-api-0",
             "@id field should match"
         );
     }
@@ -3339,7 +3339,7 @@ pub(crate) mod tests {
     /// A foreign Tailscale `get_certificate` policy (no `@id`).
     fn foreign_tailscale_policy() -> Value {
         json!({
-            "subjects": ["arrakeen.abyssinian-lime.ts.net"],
+            "subjects": ["node.tailnet.ts.net"],
             "get_certificate": [{"via": "tailscale"}]
         })
     }
@@ -3949,7 +3949,7 @@ pub(crate) mod tests {
         let client = CaddyClient::new(format!("http://127.0.0.1:{port}"));
         client.bootstrap().await.expect("bootstrap should succeed");
 
-        let deploy_domain = "arrakeen.abyssinian-lime.ts.net";
+        let deploy_domain = "node.tailnet.ts.net";
         client
             .bootstrap_deploy(
                 Some(deploy_domain),
@@ -3983,7 +3983,7 @@ pub(crate) mod tests {
         assert_eq!(policies.len(), 1, "no duplicate Tailscale policy");
         assert_eq!(
             policies[0]["@id"].as_str(),
-            Some("slip-tls-arrakeen.abyssinian-lime.ts.net"),
+            Some("slip-tls-node.tailnet.ts.net"),
             "Tailscale policy carries its stable @id"
         );
         assert_eq!(
@@ -4187,10 +4187,7 @@ pub(crate) mod tests {
 
     #[test]
     fn classify_host_tls_test_tld_is_non_public() {
-        assert_eq!(
-            classify_host_tls("arrakeen.test"),
-            TlsClassification::NonPublic
-        );
+        assert_eq!(classify_host_tls("node.test"), TlsClassification::NonPublic);
     }
 
     #[test]
@@ -4242,7 +4239,7 @@ pub(crate) mod tests {
     #[test]
     fn resolve_route_tls_non_public_absent_applies_internal() {
         assert_eq!(
-            resolve_route_tls("arrakeen.test", None),
+            resolve_route_tls("node.test", None),
             RouteTlsDecision::Apply(TlsStrategy::Internal)
         );
     }
@@ -4258,7 +4255,7 @@ pub(crate) mod tests {
     #[test]
     fn resolve_route_tls_explicit_wins_over_classification() {
         assert_eq!(
-            resolve_route_tls("arrakeen.test", Some(TlsStrategy::Acme)),
+            resolve_route_tls("node.test", Some(TlsStrategy::Acme)),
             RouteTlsDecision::Apply(TlsStrategy::Acme)
         );
     }

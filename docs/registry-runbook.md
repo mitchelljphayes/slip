@@ -44,7 +44,7 @@ token     = "${DOCKER_HUB_TOKEN}"
 ```
 
 - **`url`** is the registry host, optionally `:port`. No `https?://` scheme,
-  no trailing `/`, **no path components** (`reg.io/team` is rejected —
+  no trailing `/`, **no path components** (`registry.example.com/team` is rejected —
   per-image namespacing is carried by the image ref, not the registry URL).
 - **`username`** is optional. Absent means anonymous pull.
 - **`token`** is optional. It's an env-ref like `"${GHCR_TOKEN}"` (resolved at
@@ -92,7 +92,7 @@ echo "$TOKEN" | slip registry login ghcr.io --username slip --token-stdin
 ```
 
 - The URL must be `host[:port]` only (e.g. `ghcr.io`, `localhost:5000`).
-  A URL with a path component (`reg.io/team`) exits with code 2 (USAGE) and a
+  A URL with a path component (`registry.example.com/team`) exits with code 2 (USAGE) and a
   prescriptive message.
 - There is **no `--token` / `--password` value flag** — passing a secret on
   the argv is a leak vector (shell history, `ps`, audit logs). Use
@@ -201,5 +201,5 @@ rather than hard-failing — the running daemon is fine, the manual check just
 doesn't have the env. Structural config errors (parse fail, name mismatch)
 still hard-fail (exit 1) regardless of `--env-file`.
 
-See `docs/field-report-poi-australia.md` §3.10 for the field evidence behind
+See `docs/deployment-field-report.md` §3.10 for the field evidence behind
 this behaviour.

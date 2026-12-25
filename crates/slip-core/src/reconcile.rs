@@ -617,6 +617,32 @@ mod tests {
     // ── Tests ────────────────────────────────────────────────────────────────
 
     #[tokio::test]
+    async fn reconcile_keeps_each_hostname_in_its_own_slot() {
+        let (port, state) = start_mock_caddy().await;
+        let caddy = CaddyClient::new(format!("http://127.0.0.1:{port}"));
+        caddy.bootstrap().await.unwrap();
+        let mut app = running_state(8080);
+        app.current_routes = ["web.example.com", "api.example.com"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, hostname)| crate::deploy::RouteState {
+                hostname: hostname.into(),
+                listen: None,
+                port: 8080 + index as u16,
+            })
+            .collect();
+        let states = HashMap::from([("demo".to_string(), app)]);
+        for _ in 0..2 {
+            let summary =
+                reconcile_app_routes(&caddy, &states, &HashMap::new(), &default_backoff()).await;
+            assert_eq!(summary.routes_ok, 2);
+            let map = state.lock().await;
+            assert_eq!(map["slip-demo-0"]["match"][0]["host"][0], "web.example.com");
+            assert_eq!(map["slip-demo-1"]["match"][0]["host"][0], "api.example.com");
+        }
+    }
+
+    #[tokio::test]
     async fn reconcile_reapplies_routes_after_drift() {
         let (port, state) = start_mock_caddy().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -907,7 +933,7 @@ mod tests {
     /// A foreign Tailscale `get_certificate` policy.
     fn foreign_tailscale_policy() -> serde_json::Value {
         serde_json::json!({
-            "subjects": ["arrakeen.abyssinian-lime.ts.net"],
+            "subjects": ["node.tailnet.ts.net"],
             "get_certificate": [{"via": "tailscale"}]
         })
     }
@@ -1018,7 +1044,7 @@ mod tests {
             serde_json::json!([foreign_dns01.clone()]),
         );
 
-        let deploy_host = "arrakeen.abyssinian-lime.ts.net";
+        let deploy_host = "node.tailnet.ts.net";
         let ctx = ReconcileContext {
             caddy: caddy.clone(),
             app_states: HashMap::new(),
@@ -1044,7 +1070,7 @@ mod tests {
         assert_eq!(&after_1[0], &foreign_dns01, "foreign DNS-01 preserved");
         assert_eq!(
             after_1[1]["@id"].as_str(),
-            Some("slip-tls-arrakeen.abyssinian-lime.ts.net"),
+            Some("slip-tls-node.tailnet.ts.net"),
             "Tailscale deploy policy carries stable @id"
         );
         assert_eq!(

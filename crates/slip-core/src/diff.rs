@@ -1839,7 +1839,7 @@ mod tests {
         let repo = make_repo(|r| {
             r.routing.routes = vec![
                 crate::repo_config::RepoRouteEntry {
-                    hostname: Some("stat-stream.example.com".to_string()),
+                    hostname: Some("demo-stream.example.com".to_string()),
                     listen: None,
                     port: Some(8000),
                     container: Some("web".to_string()),
@@ -1856,7 +1856,7 @@ mod tests {
             r.env.insert("LOG_LEVEL".to_string(), "debug".to_string());
         });
         let server = make_server(|s| {
-            s.domain = "stat-stream.example.com".to_string();
+            s.domain = "demo-stream.example.com".to_string();
             s.listen = None;
         });
 

@@ -1,18 +1,21 @@
 //! Persistent state for deployed apps — JSON file-based storage and startup reconciliation.
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::caddy::{CaddyClient, Route, RouteInfo};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, RouteEntry, parse_loopback_listen_addr};
 use crate::deploy::{AppRuntimeState, AppStatus, RouteState};
-use crate::error::CaddyError;
+use crate::error::{CaddyError, RuntimeError};
 use crate::preview::{PersistedPreviewState, PreviewState};
-use crate::runtime::RuntimeBackend;
+use crate::runtime::{AppInspection, RuntimeBackend};
 
 // ─── Persisted state shape ────────────────────────────────────────────────────
 
@@ -22,6 +25,9 @@ use crate::runtime::RuntimeBackend;
 /// (e.g. `previous_container_id`, `deploy_id`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedAppState {
+    /// Legacy files recorded only successful deployments, without this field.
+    #[serde(default)]
+    pub active: Option<bool>,
     pub current_tag: Option<String>,
     pub previous_tag: Option<String>,
     pub current_container_id: Option<String>,
@@ -47,6 +53,9 @@ pub struct PersistedAppState {
     /// `None` when no apply has been recorded yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_applied: Option<String>,
+    /// Preserve fields written by a newer daemon across read/modify/write.
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// Persisted route state for a single route.
@@ -62,6 +71,7 @@ pub struct PersistedRouteState {
 impl From<&AppRuntimeState> for PersistedAppState {
     fn from(s: &AppRuntimeState) -> Self {
         Self {
+            active: Some(s.status == AppStatus::Running),
             current_tag: s.current_tag.clone(),
             previous_tag: s.previous_tag.clone(),
             current_container_id: s.current_container_id.clone(),
@@ -80,15 +90,20 @@ impl From<&AppRuntimeState> for PersistedAppState {
             current_manifest_path: s.current_manifest_path.clone(),
             kind: s.kind.clone(),
             last_applied: s.last_applied.clone(),
+            extra: HashMap::new(),
         }
     }
 }
 
 impl From<PersistedAppState> for AppRuntimeState {
     fn from(p: PersistedAppState) -> Self {
-        // Assume Running if we have a container ID or pod name; otherwise NotDeployed.
+        // This is the last recorded state. Boot must verify it before publishing routes.
         let status = if p.current_container_id.is_some() || p.current_pod_name.is_some() {
-            AppStatus::Running
+            if p.active == Some(false) {
+                AppStatus::Failed
+            } else {
+                AppStatus::Running
+            }
         } else {
             AppStatus::NotDeployed
         };
@@ -120,6 +135,52 @@ impl From<PersistedAppState> for AppRuntimeState {
 
 // ─── Save ─────────────────────────────────────────────────────────────────────
 
+// Deploy and apply update different parts of the same document in slipd.
+static APP_WRITES: Mutex<()> = Mutex::new(());
+
+fn atomic_write(path: &Path, json: &str) -> io::Result<()> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let tmp = dir.join(format!(".{}.tmp", ulid::Ulid::new()));
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup) = fs::remove_file(&tmp) {
+            tracing::warn!(path = %tmp.display(), %cleanup, "failed to remove temporary state");
+        }
+        return Err(error);
+    }
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn validate_component(value: &str) -> io::Result<()> {
+    if Path::new(value).file_name() != Some(value.as_ref()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
+fn read_existing(path: &Path) -> io::Result<PersistedAppState> {
+    match fs::read_to_string(path) {
+        Ok(json) => {
+            serde_json::from_str(&json).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PersistedAppState::default()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Save an app's runtime state to `{state_dir}/{app_name}.json`.
 ///
 /// Creates `state_dir` if it does not yet exist.
@@ -128,14 +189,21 @@ pub fn save_app_state(
     app_name: &str,
     state: &AppRuntimeState,
 ) -> Result<(), std::io::Error> {
+    validate_component(app_name)?;
     std::fs::create_dir_all(state_dir)?;
 
-    let persisted = PersistedAppState::from(state);
+    let _guard = APP_WRITES
+        .lock()
+        .map_err(|_| io::Error::other("state lock poisoned"))?;
+    let path = state_dir.join(format!("{app_name}.json"));
+    let mut persisted = PersistedAppState::from(state);
+    let existing = read_existing(&path)?;
+    persisted.last_applied = existing.last_applied.or(persisted.last_applied);
+    persisted.extra = existing.extra;
     let json = serde_json::to_string_pretty(&persisted)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-    let path = state_dir.join(format!("{app_name}.json"));
-    std::fs::write(path, json)
+    atomic_write(&path, &json)
 }
 
 /// Save the `last_applied` config for an app, merging into any existing state file.
@@ -152,34 +220,23 @@ pub fn save_last_applied(
     app_name: &str,
     app_response: &crate::api::AppResponse,
 ) -> Result<(), std::io::Error> {
+    validate_component(app_name)?;
     std::fs::create_dir_all(state_dir)?;
 
     let path = state_dir.join(format!("{app_name}.json"));
     let last_applied_json = serde_json::to_string(app_response)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-    // Try to load and merge with existing state, or create fresh.
-    let mut persisted: PersistedAppState = match std::fs::read_to_string(&path) {
-        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-        Err(_) => PersistedAppState {
-            current_tag: None,
-            previous_tag: None,
-            current_container_id: None,
-            current_port: None,
-            current_routes: Vec::new(),
-            deployed_at: None,
-            current_pod_name: None,
-            current_manifest_path: None,
-            kind: None,
-            last_applied: None,
-        },
-    };
+    let _guard = APP_WRITES
+        .lock()
+        .map_err(|_| io::Error::other("state lock poisoned"))?;
+    let mut persisted = read_existing(&path)?;
 
     persisted.last_applied = Some(last_applied_json);
 
     let json = serde_json::to_string_pretty(&persisted)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, json)
+    atomic_write(&path, &json)
 }
 
 // ─── Load ─────────────────────────────────────────────────────────────────────
@@ -192,7 +249,7 @@ pub fn save_last_applied(
 pub fn load_app_states(
     state_dir: &Path,
 ) -> Result<HashMap<String, AppRuntimeState>, std::io::Error> {
-    if !state_dir.exists() {
+    if !state_dir.try_exists()? {
         return Ok(HashMap::new());
     }
 
@@ -235,64 +292,295 @@ pub fn load_app_states(
 
 // ─── Verify containers ────────────────────────────────────────────────────────
 
-/// Verify that persisted containers still exist in the runtime.
-///
-/// For each app state that has a `current_container_id`, calls
-/// [`RuntimeBackend::container_exists`]. If the container is gone, the state is
-/// cleaned up and the status set to [`AppStatus::NotDeployed`].
+/// Read-only verification for callers without an operator recovery policy.
 pub async fn verify_containers(
     runtime: &dyn RuntimeBackend,
-    states: HashMap<String, AppRuntimeState>,
+    mut states: HashMap<String, AppRuntimeState>,
 ) -> HashMap<String, AppRuntimeState> {
-    let mut verified = HashMap::with_capacity(states.len());
+    for (app, state) in &mut states {
+        verify_app(runtime, app, state, None, false).await;
+    }
+    states
+}
 
-    for (app_name, mut state) in states {
-        // Pod-based apps: skip container existence check — pods are managed
-        // differently (via `podman kube play`) and don't use container IDs.
-        if state.current_pod_name.is_some() {
-            tracing::info!(app = %app_name, "pod-based app, skipping container verification");
-            verified.insert(app_name, state);
+fn matches_target(route: &RouteState, entry: &RouteEntry) -> bool {
+    match (&route.listen, &entry.listen) {
+        (Some(saved), Some(configured)) => {
+            route.hostname.is_empty()
+                && entry.hostname.is_none()
+                && parse_loopback_listen_addr(saved)
+                    .is_ok_and(|addr| parse_loopback_listen_addr(configured).ok() == Some(addr))
+        }
+        (None, None) => {
+            !route.hostname.is_empty() && entry.hostname.as_deref() == Some(route.hostname.as_str())
+        }
+        _ => false,
+    }
+}
+
+/// Boot only. Never use the recovery policy in periodic reconciliation.
+pub async fn verify_startup(
+    runtime: &dyn RuntimeBackend,
+    states: &mut HashMap<String, AppRuntimeState>,
+    apps: &HashMap<String, AppConfig>,
+    dir: &Path,
+    recover_stopped: bool,
+) {
+    for (app, state) in states {
+        let Some(config) = apps.get(app).filter(|config| config.app.name == *app) else {
+            tracing::warn!(%app, "no matching app configuration; skipping startup verification");
+            state.status = AppStatus::Failed;
+            continue;
+        };
+        // Never republish a stale public hostname after switching to loopback.
+        let targets = config.routing.effective_routes();
+        if targets.iter().any(|entry| entry.listen.is_some())
+            && state
+                .current_routes
+                .iter()
+                .any(|route| !targets.iter().any(|entry| matches_target(route, entry)))
+        {
+            tracing::warn!(%app, "saved routes disagree with listener configuration; skipping recovery");
+            state.status = AppStatus::Failed;
             continue;
         }
+        let changed = verify_app(runtime, app, state, Some(config), recover_stopped).await;
+        if changed && let Err(error) = save_app_state(dir, app, state) {
+            tracing::error!(%app, %error, "could not persist verified port changes");
+        }
+    }
+}
 
-        match &state.current_container_id {
-            None => {
-                // Nothing to verify — keep as-is.
-                verified.insert(app_name, state);
-            }
-            Some(container_id) => {
-                match runtime.container_exists(container_id).await {
-                    Ok(true) => {
-                        tracing::info!(app = %app_name, container_id, "container verified running");
-                        verified.insert(app_name, state);
-                    }
-                    Ok(false) => {
-                        tracing::warn!(
-                            app = %app_name,
-                            container_id,
-                            "container no longer exists, clearing state"
-                        );
-                        state.current_container_id = None;
-                        state.current_port = None;
-                        state.status = AppStatus::NotDeployed;
-                        verified.insert(app_name, state);
-                    }
-                    Err(e) => {
-                        // Docker error — don't clear state, it might be transient
-                        tracing::warn!(
-                            app = %app_name,
-                            container_id,
-                            error = %e,
-                            "failed to verify container, keeping state"
-                        );
-                        verified.insert(app_name, state);
-                    }
+async fn verify_app(
+    runtime: &dyn RuntimeBackend,
+    app: &str,
+    state: &mut AppRuntimeState,
+    config: Option<&AppConfig>,
+    recover: bool,
+) -> bool {
+    if state.status != AppStatus::Running {
+        return false;
+    }
+    if let Some(pod) = &state.current_pod_name {
+        match inspect_pod(runtime, pod, state, config).await {
+            Ok(ports) => {
+                let primary = ports.first().copied();
+                let mut changed = state.current_port != primary;
+                state.current_port = primary;
+                for (route, port) in state.current_routes.iter_mut().zip(ports) {
+                    changed |= route.port != port;
+                    route.port = port;
                 }
+                return changed;
+            }
+            Err(error) => {
+                tracing::warn!(%app, %error, "pod unverified; retaining state and skipping routes");
+                state.status = AppStatus::Failed;
+                return false;
             }
         }
     }
+    match inspect_deployment(runtime, app, state, recover).await {
+        Ok(AppInspection::Running(port)) => {
+            let changed = state.current_port != port
+                || state.current_routes.iter().any(|r| Some(r.port) != port);
+            state.current_port = port;
+            if let Some(port) = port {
+                for route in &mut state.current_routes {
+                    route.port = port;
+                }
+            } else {
+                state.current_routes.clear();
+            }
+            return changed;
+        }
+        Ok(AppInspection::Missing) => {
+            tracing::warn!(%app, "deployed container is missing");
+            state.current_container_id = None;
+            state.current_port = None;
+            state.current_routes.clear();
+            state.status = AppStatus::NotDeployed;
+        }
+        Ok(AppInspection::Stopped) => {
+            tracing::warn!(%app, "deployed container is stopped; skipping routes");
+            state.status = AppStatus::Failed;
+        }
+        Err(error) => {
+            tracing::warn!(%app, %error, "deployment unverified; retaining state and skipping routes");
+            state.status = AppStatus::Failed;
+        }
+    }
+    false
+}
 
-    verified
+async fn inspect_deployment(
+    runtime: &dyn RuntimeBackend,
+    app: &str,
+    state: &AppRuntimeState,
+    recover: bool,
+) -> Result<AppInspection, RuntimeError> {
+    let invalid =
+        || RuntimeError::ContainerError("incomplete or ambiguous deployment state".into());
+    let worker = match state.kind.as_deref() {
+        Some("worker") => true,
+        Some("container") | None if state.current_port.is_some() => false,
+        _ => return Err(invalid()),
+    };
+    let id = state.current_container_id.as_deref().ok_or_else(invalid)?;
+    let tag = state.current_tag.as_deref().ok_or_else(invalid)?;
+    let mut result = runtime.inspect_app(id, app, tag).await?;
+    if result == AppInspection::Stopped && recover && state.deployed_at.is_some() {
+        tracing::info!(%app, "starting previously active container");
+        runtime.start_container(id).await?;
+        result = runtime.inspect_app(id, app, tag).await?;
+    }
+    match result {
+        AppInspection::Running(_) if worker => Ok(AppInspection::Running(None)),
+        AppInspection::Running(None | Some(0)) => Err(RuntimeError::NoPortAssigned),
+        other => Ok(other),
+    }
+}
+
+/// Validate every member and resolve bindings in persisted route order.
+/// Publish the new ports only once every lookup has succeeded.
+async fn inspect_pod(
+    runtime: &dyn RuntimeBackend,
+    pod: &str,
+    state: &AppRuntimeState,
+    config: Option<&AppConfig>,
+) -> Result<Vec<u16>, RuntimeError> {
+    #[derive(Deserialize)]
+    struct Manifest {
+        metadata: Metadata,
+        spec: Spec,
+    }
+    #[derive(Deserialize)]
+    struct Metadata {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Spec {
+        containers: Vec<Member>,
+    }
+    #[derive(Deserialize)]
+    struct Member {
+        name: String,
+        #[serde(default)]
+        ports: Vec<Port>,
+    }
+    #[derive(Deserialize)]
+    struct Port {
+        #[serde(rename = "containerPort")]
+        number: u16,
+        protocol: Option<String>,
+    }
+
+    let invalid = || RuntimeError::ContainerError("cannot verify rendered pod manifest".into());
+    if state.current_container_id.is_some() || !matches!(state.kind.as_deref(), None | Some("pod"))
+    {
+        return Err(invalid());
+    }
+    let path = state.current_manifest_path.as_deref().ok_or_else(invalid)?;
+    let bytes = fs::read(path).map_err(|_| invalid())?;
+    let manifest: Manifest = serde_yaml::from_slice(&bytes).map_err(|_| invalid())?;
+    if manifest.metadata.name != pod
+        || manifest.spec.containers.is_empty()
+        || !pod.starts_with(|c: char| c.is_ascii_alphanumeric())
+    {
+        return Err(invalid());
+    }
+    let mut ports = Vec::new();
+    for member in manifest.spec.containers {
+        let name = format!("{pod}-{}", member.name);
+        if !runtime.container_is_running(&name).await? {
+            return Err(RuntimeError::ContainerNotRunning(name));
+        }
+        for port in member.ports {
+            if matches!(port.protocol.as_deref(), None | Some("TCP")) {
+                ports.push((member.name.clone(), port.number));
+            }
+        }
+    }
+    if state.current_port.is_none() && state.current_routes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let configured = config
+        .map(|c| c.routing.effective_routes())
+        .unwrap_or_default();
+    let mut hosts = Vec::new();
+    let mut old_to_new = HashMap::new();
+    let mut new_to_old = HashMap::new();
+    for index in 0..state.current_routes.len().max(1) {
+        let route = state.current_routes.get(index);
+        let old = route
+            .map(|r| r.port)
+            .or(state.current_port)
+            .ok_or_else(invalid)?;
+        let mut matches = configured
+            .iter()
+            .filter(|entry| route.is_none_or(|r| matches_target(r, entry)));
+        let requested = matches.next().and_then(|r| r.port);
+        if matches.next().is_some() {
+            return Err(invalid());
+        }
+        let mut candidates = ports
+            .iter()
+            .filter(|(_, port)| requested.is_none_or(|p| p == *port));
+        let (member, port) = candidates.next().ok_or_else(invalid)?;
+        if candidates.next().is_some() || *port == 0 {
+            return Err(invalid());
+        }
+        let host = runtime.pod_container_port(pod, member, *port).await?;
+        // Aliases may share a binding. Separate backends must stay separate.
+        if host == 0
+            || old_to_new.insert(old, host).is_some_and(|p| p != host)
+            || new_to_old.insert(host, old).is_some_and(|p| p != old)
+        {
+            return Err(RuntimeError::NoPortAssigned);
+        }
+        hosts.push(host);
+    }
+    Ok(hosts)
+}
+
+/// Preview containers are verified but never started by boot recovery.
+pub async fn verify_previews(
+    runtime: &dyn RuntimeBackend,
+    previews: &mut HashMap<String, PreviewState>,
+    apps: &HashMap<String, AppConfig>,
+    dir: &Path,
+) {
+    for (key, preview) in previews {
+        if !apps.contains_key(&preview.app)
+            || *key != format!("{}:{}", preview.app, preview.preview_id)
+            || preview
+                .expires_at
+                .is_some_and(|expires| expires <= Utc::now())
+        {
+            preview.status = AppStatus::Failed;
+            continue;
+        }
+        let app = format!("{}-preview-{}", preview.app, preview.preview_id);
+        let mut state = AppRuntimeState {
+            status: preview.status.clone(),
+            current_container_id: preview.container_id.clone(),
+            current_pod_name: preview.pod_name.clone(),
+            current_manifest_path: preview.manifest_path.clone(),
+            current_tag: preview.tag.clone(),
+            current_port: preview.port,
+            kind: (preview.port.is_none() && preview.pod_name.is_none()).then(|| "worker".into()),
+            ..Default::default()
+        };
+        let changed = verify_app(runtime, &app, &mut state, None, false).await;
+        preview.status = state.status;
+        preview.port = state.current_port;
+        preview.container_id = state.current_container_id;
+        if changed
+            && let Err(error) = save_preview_state(dir, &preview.app, &preview.preview_id, preview)
+        {
+            tracing::error!(%app, %error, "could not persist verified preview port");
+        }
+    }
 }
 
 // ─── Reconcile Caddy ──────────────────────────────────────────────────────────
@@ -416,6 +704,8 @@ pub fn save_preview_state(
     preview_id: &str,
     state: &PreviewState,
 ) -> Result<(), std::io::Error> {
+    validate_component(app_name)?;
+    validate_component(preview_id)?;
     let preview_dir = state_dir.join("previews").join(app_name);
     std::fs::create_dir_all(&preview_dir)?;
 
@@ -424,7 +714,7 @@ pub fn save_preview_state(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     let path = preview_dir.join(format!("{preview_id}.json"));
-    std::fs::write(path, json)
+    atomic_write(&path, &json)
 }
 
 /// Load all persisted preview states from `{state_dir}/previews/**/*.json`.
@@ -582,6 +872,387 @@ mod tests {
     }
 
     // ── Round-trip ────────────────────────────────────────────────────────────
+
+    fn boot_state() -> AppRuntimeState {
+        let mut state = sample_state();
+        state.current_container_id = Some("a".repeat(64));
+        state.current_routes = ["one.example.org", "two.example.org"]
+            .map(|hostname| RouteState {
+                hostname: hostname.into(),
+                listen: None,
+                port: 54321,
+            })
+            .into();
+        state
+    }
+
+    fn configs() -> HashMap<String, AppConfig> {
+        HashMap::from([(
+            "myapp".into(),
+            toml::from_str(
+                r#"
+            [app]
+            name = "myapp"
+            image = "myapp"
+            [routing]
+            domain = "one.example.org"
+            port = 8080
+            [health]
+            [deploy]
+        "#,
+            )
+            .unwrap(),
+        )])
+    }
+
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    async fn mock_runtime(
+        before: &'static str,
+        after: &'static str,
+    ) -> (crate::PodmanBackend, Arc<AtomicUsize>) {
+        use axum::http::{Method, StatusCode, Uri};
+        use serde_json::json;
+        let starts = Arc::new(AtomicUsize::new(0));
+        let count = starts.clone();
+        let router = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let count = count.clone();
+            async move {
+                let id = "a".repeat(64);
+                if method == Method::POST {
+                    assert!(uri.path().ends_with(&format!("/containers/{id}/start")));
+                    count.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::NO_CONTENT, axum::Json(json!(null)));
+                }
+                let mode = if count.load(Ordering::SeqCst) == 0 { before } else { after };
+                let status = match mode {
+                    "missing" => StatusCode::NOT_FOUND,
+                    "error" => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::OK,
+                };
+                let running = matches!(mode, "running" | "no-port");
+                let started = match mode {
+                    "created-old" => Some("2024-08-01T00:00:00.123456789Z"),
+                    "created-zero" => Some("0001-01-01T00:00:00Z"),
+                    _ => None,
+                };
+                let app = if mode == "foreign" { "other" } else { "myapp" };
+                let ports = if mode == "no-port" { json!({}) } else {
+                    json!({"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"49001"}]})
+                };
+                (status, axum::Json(json!({
+                    "Id": id, "message": "test",
+                    "State": {"Running": running, "StartedAt":started, "Status": if running {"running"} else if mode.starts_with("created") {"created"} else {"exited"}},
+                    "Config":{"Labels":{"slip.app":app,"slip.managed": if mode == "unmanaged" {"false"} else {"true"},"slip.tag":"v1.2.3"}},
+                    "NetworkSettings":{"Ports": ports}
+                })))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (crate::PodmanBackend::mock_http(&url), starts)
+    }
+
+    #[tokio::test]
+    async fn boot_refreshes_all_ports_and_only_starts_opted_in_stopped_apps() {
+        for (before, recover, expected) in [
+            ("running", false, 0),
+            ("exited", true, 1),
+            ("created-old", true, 1),
+        ] {
+            let (runtime, starts) = mock_runtime(before, "running").await;
+            let dir = TempDir::new().unwrap();
+            save_app_state(dir.path(), "myapp", &boot_state()).unwrap();
+            let mut states = load_app_states(dir.path()).unwrap();
+            verify_startup(&runtime, &mut states, &configs(), dir.path(), recover).await;
+            assert_eq!(starts.load(Ordering::SeqCst), expected);
+            assert_eq!(states["myapp"].status, AppStatus::Running);
+            let saved = load_app_states(dir.path()).unwrap();
+            assert_eq!(saved["myapp"].current_port, Some(49001));
+            assert_eq!(saved["myapp"].current_routes.len(), 2);
+            assert!(
+                saved["myapp"]
+                    .current_routes
+                    .iter()
+                    .all(|r| r.port == 49001)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_fails_closed_and_keeps_last_good_snapshot() {
+        for (before, recover) in [
+            ("exited", false),
+            ("created", true),
+            ("created-zero", true),
+            ("created-old", false),
+            ("foreign", true),
+            ("unmanaged", true),
+            ("missing", true),
+            ("error", true),
+            ("no-port", true),
+            ("exited", true),
+        ] {
+            let (runtime, starts) = mock_runtime(before, "exited").await;
+            let dir = TempDir::new().unwrap();
+            save_app_state(dir.path(), "myapp", &boot_state()).unwrap();
+            let mut states = load_app_states(dir.path()).unwrap();
+            verify_startup(&runtime, &mut states, &configs(), dir.path(), recover).await;
+            assert_eq!(
+                starts.load(Ordering::SeqCst),
+                usize::from(before == "exited" && recover)
+            );
+            assert_ne!(states["myapp"].status, AppStatus::Running);
+            if before == "missing" {
+                assert!(states["myapp"].current_container_id.is_none());
+                assert!(states["myapp"].current_routes.is_empty());
+            } else {
+                assert_eq!(states["myapp"].current_port, Some(54321));
+                assert_eq!(
+                    states["myapp"].current_container_id,
+                    boot_state().current_container_id
+                );
+            }
+            assert_eq!(
+                load_app_states(dir.path()).unwrap()["myapp"].current_port,
+                Some(54321)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_requires_config_and_active_worker_and_never_starts_pods() {
+        let (runtime, starts) = mock_runtime("exited", "no-port").await;
+        let dir = TempDir::new().unwrap();
+        let mut worker = boot_state();
+        worker.kind = Some("worker".into());
+        worker.current_port = None;
+        worker.current_routes.clear();
+        let mut states = HashMap::from([("myapp".into(), worker.clone())]);
+        verify_startup(&runtime, &mut states, &HashMap::new(), dir.path(), true).await;
+        assert_eq!(states["myapp"].status, AppStatus::Failed);
+        let mut inactive = worker.clone();
+        inactive.status = AppStatus::Failed;
+        save_app_state(dir.path(), "myapp", &inactive).unwrap();
+        let mut states = load_app_states(dir.path()).unwrap();
+        verify_startup(&runtime, &mut states, &configs(), dir.path(), true).await;
+        let mut pod = AppRuntimeState {
+            current_pod_name: Some("test".into()),
+            current_container_id: None,
+            kind: Some("pod".into()),
+            ..boot_state()
+        };
+        verify_app(&runtime, "myapp", &mut pod, None, true).await;
+        assert_eq!(pod.status, AppStatus::Failed);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        verify_app(&runtime, "myapp", &mut worker, None, true).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(worker.status, AppStatus::Running);
+        assert!(worker.current_port.is_none());
+    }
+
+    #[test]
+    fn corrupt_state_is_not_replaced_by_apply_or_deploy() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("myapp.json");
+        fs::write(&path, "{").unwrap();
+        assert!(save_last_applied(dir.path(), "myapp", &sample_app_response()).is_err());
+        assert!(save_app_state(dir.path(), "myapp", &sample_state()).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "{");
+    }
+
+    #[tokio::test]
+    async fn legacy_deployment_survives_config_apply_and_failed_recovery() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("myapp.json");
+        let mut legacy = serde_json::to_value(PersistedAppState::from(&boot_state())).unwrap();
+        legacy.as_object_mut().unwrap().remove("active");
+        legacy["future_field"] = serde_json::json!("keep");
+        fs::write(&path, legacy.to_string()).unwrap();
+        save_last_applied(dir.path(), "myapp", &sample_app_response()).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let (runtime, starts) = mock_runtime("created-old", "error").await;
+        let mut states = load_app_states(dir.path()).unwrap();
+        verify_startup(&runtime, &mut states, &configs(), dir.path(), true).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(states["myapp"].status, AppStatus::Failed);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        let restored = read_existing(&path).unwrap();
+        assert_eq!(restored.extra["future_field"], "keep");
+        assert_eq!(
+            restored.current_container_id,
+            boot_state().current_container_id
+        );
+        assert_eq!(restored.current_port, Some(54321));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_maps_pod_routes_by_hostname_and_member_without_partial_updates() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pod.yaml");
+        fs::write(
+            &path,
+            r#"
+metadata: {name: myapp-1}
+spec:
+  containers:
+    - {name: api, ports: [{containerPort: 9000}]}
+    - {name: web, ports: [{containerPort: 8080}]}
+"#,
+        )
+        .unwrap();
+        let cli = dir.path().join("mock-podman");
+        fs::write(
+            &cli,
+            r#"#!/bin/sh
+case "$*" in
+  'port myapp-1-web 8080/tcp') echo 127.0.0.1:51111 ;;
+  'port myapp-1-api 9000/tcp') echo 127.0.0.1:52222 ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let (runtime, starts) = mock_runtime("running", "error").await;
+        let runtime = runtime.with_mock_cli(&cli);
+        let mut pod = AppRuntimeState {
+            current_container_id: None,
+            current_pod_name: Some("myapp-1".into()),
+            current_manifest_path: Some(path),
+            kind: Some("pod".into()),
+            ..boot_state()
+        };
+        pod.current_routes[1].port = 54322;
+        let mut apps = configs();
+        let routing = &mut apps.get_mut("myapp").unwrap().routing;
+        routing.routes = [("two.example.org", 9000), ("one.example.org", 8080)]
+            .map(|(hostname, port)| crate::RouteEntry {
+                hostname: Some(hostname.into()),
+                listen: None,
+                port: Some(port),
+                tls: None,
+            })
+            .into();
+        for second in [None, Some(8080), Some(9000)] {
+            apps.get_mut("myapp").unwrap().routing.routes[0].port = second;
+            let mut states = HashMap::from([("myapp".into(), pod.clone())]);
+            verify_startup(&runtime, &mut states, &apps, dir.path(), true).await;
+            let result = &states["myapp"];
+            if second == Some(9000) {
+                assert_eq!(result.status, AppStatus::Running);
+                let saved = load_app_states(dir.path()).unwrap();
+                assert_eq!(saved["myapp"].current_port, Some(51111));
+                assert_eq!(saved["myapp"].current_routes[0].port, 51111);
+                assert_eq!(saved["myapp"].current_routes[1].port, 52222);
+            } else {
+                assert_eq!(result.status, AppStatus::Failed);
+                assert_eq!(result.current_routes[0].port, 54321);
+                assert_eq!(result.current_routes[1].port, 54322);
+            }
+        }
+        let routing = &mut apps.get_mut("myapp").unwrap().routing;
+        routing.domain = None;
+        for (entry, addr) in routing
+            .routes
+            .iter_mut()
+            .zip(["[::1]:9001", "127.0.0.1:8001"])
+        {
+            entry.hostname = None;
+            entry.listen = Some(addr.into());
+        }
+        let mut stale = HashMap::from([("myapp".into(), pod.clone())]);
+        verify_startup(&runtime, &mut stale, &apps, dir.path(), true).await;
+        assert_eq!(stale["myapp"].status, AppStatus::Failed);
+        assert!(crate::reconcile::collect_running_app_routes(&stale, &apps).is_empty());
+
+        for (route, addr) in pod
+            .current_routes
+            .iter_mut()
+            .zip(["127.0.0.1:8001", "[0:0:0:0:0:0:0:1]:9001"])
+        {
+            route.hostname.clear();
+            route.listen = Some(addr.into());
+        }
+        let mut states = HashMap::from([("myapp".into(), pod)]);
+        verify_startup(&runtime, &mut states, &apps, dir.path(), true).await;
+        let routes = crate::reconcile::collect_running_app_routes(&states, &apps);
+        assert_eq!(routes.len(), 2);
+        assert!(
+            routes
+                .iter()
+                .all(|(_, _, r)| r.hostname.is_empty() && r.listen.is_some())
+        );
+        assert_eq!(routes[0].2.port, 51111);
+        assert_eq!(routes[1].2.port, 52222);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pod_members_must_be_running_and_previews_never_restart() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pod.yaml");
+        fs::write(
+            &path,
+            "metadata: {name: job-1}\nspec: {containers: [{name: queue}]}",
+        )
+        .unwrap();
+        for (mode, expected) in [
+            ("running", AppStatus::Running),
+            ("exited", AppStatus::Failed),
+        ] {
+            let (runtime, starts) = mock_runtime(mode, "running").await;
+            let mut pod = AppRuntimeState {
+                status: AppStatus::Running,
+                current_pod_name: Some("job-1".into()),
+                current_manifest_path: Some(path.clone()),
+                kind: Some("pod".into()),
+                ..Default::default()
+            };
+            verify_app(&runtime, "job", &mut pod, None, true).await;
+            assert_eq!(pod.status, expected);
+            let mut preview = sample_preview_state();
+            preview.container_id = boot_state().current_container_id;
+            let mut previews = HashMap::from([("myapp:pr-99".into(), preview)]);
+            verify_previews(&runtime, &mut previews, &configs(), dir.path()).await;
+            assert_eq!(previews["myapp:pr-99"].status, AppStatus::Failed);
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_is_private_atomic_and_preserves_apply_baseline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("myapp.json");
+        save_last_applied(dir.path(), "myapp", &sample_app_response()).unwrap();
+        let original = dir.path().join("original");
+        fs::hard_link(&path, &original).unwrap();
+        let bytes = fs::read(&original).unwrap();
+        save_app_state(dir.path(), "myapp", &sample_state()).unwrap();
+        assert_eq!(fs::read(original).unwrap(), bytes);
+        assert_ne!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            load_app_states(dir.path()).unwrap()["myapp"]
+                .last_applied
+                .is_some()
+        );
+        let blocked = dir.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        assert!(atomic_write(&blocked, "bad").is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
 
     #[test]
     fn test_save_and_load_round_trip() {

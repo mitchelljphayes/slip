@@ -178,9 +178,9 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppInfo {
-    /// Unique app name. Must match filename (walden-api.toml → name = "walden-api")
+    /// Unique app name. Must match filename (sample-api.toml → name = "sample-api")
     pub name: String,
-    /// Full image reference without tag (e.g., "ghcr.io/mitchelljphayes/walden-api")
+    /// Full image reference without tag (e.g., "ghcr.io/youruser/sample-api")
     pub image: String,
     /// Per-app HMAC secret. Overrides global secret if set.
     pub secret: Option<String>,
@@ -188,7 +188,7 @@ pub struct AppInfo {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RoutingConfig {
-    /// Domain(s) to route to this app (e.g., "api.walden.sh")
+    /// Domain(s) to route to this app (e.g., "api.example.com")
     pub domain: String,
     /// Container's internal listening port
     pub port: u16,
@@ -231,7 +231,7 @@ pub struct DeployConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct EnvFileConfig {
-    /// Path to .env file on the server (e.g., "/etc/slip/secrets/walden-api.env")
+    /// Path to .env file on the server (e.g., "/etc/slip/secrets/sample-api.env")
     pub path: PathBuf,
 }
 
@@ -389,8 +389,8 @@ Trigger a new deploy. This is the primary endpoint — called by CI.
 **Request:**
 ```json
 {
-  "app": "walden-api",
-  "image": "ghcr.io/mitchelljphayes/walden-api",
+  "app": "sample-api",
+  "image": "ghcr.io/youruser/sample-api",
   "tag": "sha-abc123f"
 }
 ```
@@ -406,7 +406,7 @@ Trigger a new deploy. This is the primary endpoint — called by CI.
 ```json
 {
   "deploy_id": "dep_01jqxyz4abcde12345fghijk",
-  "app": "walden-api",
+  "app": "sample-api",
   "tag": "sha-abc123f",
   "status": "accepted"
 }
@@ -420,7 +420,7 @@ Trigger a new deploy. This is the primary endpoint — called by CI.
 | 400 | `{"error": "missing field: tag"}` | Invalid payload |
 | 401 | `{"error": "invalid signature"}` | HMAC verification failed |
 | 404 | `{"error": "unknown app: foo"}` | App not registered |
-| 409 | `{"error": "deploy already in progress for walden-api"}` | Concurrent deploy |
+| 409 | `{"error": "deploy already in progress for sample-api"}` | Concurrent deploy |
 
 #### `GET /v1/deploys/:deploy_id`
 
@@ -432,7 +432,7 @@ Poll deploy status. Used by CI to check if a deploy completed.
 ```json
 {
   "deploy_id": "dep_01jqxyz4abcde12345fghijk",
-  "app": "walden-api",
+  "app": "sample-api",
   "tag": "sha-abc123f",
   "status": "health_checking",
   "started_at": "2026-03-23T10:30:00Z",
@@ -453,7 +453,7 @@ Overall daemon and app status.
   "daemon": "ok",
   "uptime_seconds": 86400,
   "apps": {
-    "walden-api": {
+    "sample-api": {
       "status": "running",
       "tag": "sha-abc123f",
       "deployed_at": "2026-03-23T10:30:00Z",
@@ -543,7 +543,7 @@ impl DockerClient {
 ```rust
 impl DockerClient {
     /// Pull an image from a registry.
-    /// `image_ref` is the full reference: "ghcr.io/mitchelljphayes/walden-api:sha-abc123f"
+    /// `image_ref` is the full reference: "ghcr.io/youruser/sample-api:sha-abc123f"
     /// `credentials` is optional registry auth.
     pub async fn pull_image(
         &self,
@@ -830,7 +830,7 @@ impl CaddyClient {
 }
 ```
 
-> **Important:** The design doc originally used index-based route addressing (`routes/0/handle/0/...`). This spec uses Caddy's `@id` feature instead, which lets us address routes by name (`/id/slip-walden-api`). This is critical — with multiple apps, index-based addressing is fragile and race-prone.
+> **Important:** The design doc originally used index-based route addressing (`routes/0/handle/0/...`). This spec uses Caddy's `@id` feature instead, which lets us address routes by name (`/id/slip-sample-api`). This is critical — with multiple apps, index-based addressing is fragile and race-prone.
 
 #### Caddy Reconciliation on Startup
 
@@ -1293,9 +1293,9 @@ In Phase 1 (before SQLite), app runtime state is persisted as JSON to allow reco
 
 ```
 /var/lib/slip/state/
-├── walden-api.json
-├── walden-web.json
-└── sh-web.json
+├── sample-api.json
+├── sample-web.json
+└── blog.json
 ```
 
 ```rust
@@ -1320,8 +1320,8 @@ slip-{app_name}-{tag_prefix}
 ```
 
 Examples:
-- `slip-walden-api-sha-abc123f`
-- `slip-walden-web-sha-def456a`
+- `slip-sample-api-sha-abc123f`
+- `slip-sample-web-sha-def456a`
 
 The tag is truncated to 12 characters to keep names reasonable. All slip-managed containers are labelled with:
 - `slip.app={app_name}`
@@ -1473,7 +1473,7 @@ Suggested build order, roughly one ticket per step. Each step produces testable,
 
 ### Index-based Caddy route addressing (from design doc)
 
-**Changed to `@id`-based addressing.** The design doc used `routes/0/handle/0/...` paths. With multiple apps, route indices shift when routes are added or removed, making index-based addressing fragile. Caddy's `@id` feature (`/id/slip-walden-api`) gives stable, named addressing.
+**Changed to `@id`-based addressing.** The design doc used `routes/0/handle/0/...` paths. With multiple apps, route indices shift when routes are added or removed, making index-based addressing fragile. Caddy's `@id` feature (`/id/slip-sample-api`) gives stable, named addressing.
 
 ### Fixed port allocation per app
 
