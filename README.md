@@ -179,6 +179,42 @@ slip deploy myapp sha-abc123f \
   --secret "$SLIP_SECRET"
 ```
 
+## Sync app secrets from 1Password
+
+Install a trusted `op` with `environment secret get` (available in 2.44.0),
+sign in, and copy the 26-character Environment ID from 1Password. Choose the
+keys explicitly. Preview reads and validates every selected value locally;
+it needs neither `--server` nor a Slip token and makes no request to slipd.
+
+```sh
+slip secrets sync web --provider 1password --environment "$ENVIRONMENT_ID" \
+  --key API_KEY --key SESSION_SECRET --dry-run
+
+# Supply the admin token via SLIP_TOKEN in your environment.
+slip --server https://slip.example.com secrets sync web \
+  --provider 1password --environment "$ENVIRONMENT_ID" \
+  --key API_KEY --key SESSION_SECRET --json
+```
+
+**Pass `--server` explicitly for every upload.** Sync ignores `[remote].server`
+in `slip.toml` so a repository cannot choose where your secrets and admin token go.
+Sync uses HTTPS or local HTTP (`localhost`, `127.0.0.1`, `[::1]`), bypasses
+proxies and refuses redirects. It reads each key separately as JSON from
+`op`, without running code in the Environment or falling back to shell values.
+Missing, empty, masked or invalid values stop the upload. Duplicate keys
+and internal `__` keys are rejected. Preview cannot check server permissions
+or conflicts with service bindings.
+
+One authenticated request sets or overwrites the selected keys. Other keys
+remain untouched. Output lists names only; `--json` returns `app`, `provider`,
+`keys` and `dry_run`. The daemon stores a copy on disk in its per-app secret
+store. Values do not refresh automatically. Rerun sync after rotation and
+deploy to pick up the new values.
+
+**Upgrade `slipd` as well as the CLI** for reserved-key protection, rollback
+on batch write failures, and deploys and previews that stop before replacing
+running workloads if app secrets or a configured env file cannot be read.
+
 ## Comparison
 
 | Feature | slip | Dokku | CapRover | Kamal | k8s |
@@ -281,7 +317,8 @@ Cargo workspace with three crates:
 | `/v1/deploys/{id}` | GET | Deploy progress and status |
 | `/v1/apps/{name}` | GET/PATCH/DELETE | App config management |
 | `/v1/apps/{name}/rollback` | POST | Rollback to previous deploy |
-| `/v1/secrets/{app}/{key}` | PUT/GET/DELETE | Per-app secrets |
+| `/v1/apps/{app}/secrets` | PUT/GET | Set secrets or list their names |
+| `/v1/apps/{app}/secrets/{key}` | DELETE | Remove one secret |
 
 ## Development
 

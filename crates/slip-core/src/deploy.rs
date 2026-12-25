@@ -548,6 +548,17 @@ pub(crate) async fn execute_deploy_inner(
         None => app_config.clone(),
     };
 
+    let mut env_vars =
+        match resolve_env_vars_for_app(&effective_config, shared.secrets_store, &app_name) {
+            Ok(vars) => vars,
+            Err(reason) => {
+                ctx.fail(reason);
+                record_deploy(&shared, ctx);
+                set_app_failed(shared.app_states, &app_name);
+                return;
+            }
+        };
+
     // Reconcile before starting (or stopping, for recreate) any app container.
     // Only the applied server declarations are authoritative, never stale image
     // needs. Credentials stay in the secrets store, outside public config/env.
@@ -584,7 +595,6 @@ pub(crate) async fn execute_deploy_inner(
     };
 
     // ── STRATEGY DISPATCH ────────────────────────────────────────────────────
-    let mut env_vars = resolve_env_vars_for_app(&effective_config, shared.secrets_store, &app_name);
     // Binding keys have already been checked against manual env and secrets.
     for (key, value) in binding_env {
         let prefix = format!("{key}=");
@@ -2093,7 +2103,7 @@ pub(crate) fn resolve_env_vars_for_app(
     app_config: &AppConfig,
     secrets_store: Option<&crate::secrets::SecretsStore>,
     app_name: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>, &'static str> {
     let mut vars: Vec<String> = app_config
         .env
         .iter()
@@ -2101,9 +2111,10 @@ pub(crate) fn resolve_env_vars_for_app(
         .collect();
 
     // Read env_file if configured
-    if let Some(ref env_file) = app_config.env_file
-        && let Ok(contents) = std::fs::read_to_string(&env_file.path)
-    {
+    if let Some(ref env_file) = app_config.env_file {
+        let contents = std::fs::read_to_string(&env_file.path).map_err(|_| {
+            "[env_file_read_failed] cannot read configured env file; check path, permissions and UTF-8 encoding"
+        })?;
         for line in contents.lines() {
             let line = line.trim();
             if !line.is_empty() && !line.starts_with('#') {
@@ -2121,9 +2132,10 @@ pub(crate) fn resolve_env_vars_for_app(
         .unwrap_or_default();
 
     // Inject secrets — they override env vars with matching keys
-    if let Some(store) = secrets_store
-        && let Ok(secrets) = store.get_all(app_name)
-    {
+    if let Some(store) = secrets_store {
+        let secrets = store.get_all(app_name).map_err(|_| {
+            "[secrets_read_failed] cannot read app secrets; check storage, permissions and UTF-8 encoding"
+        })?;
         let env_keys: std::collections::HashSet<String> = app_config.env.keys().cloned().collect();
         let mut injected_count = 0usize;
         for (key, value) in &secrets {
@@ -2151,7 +2163,7 @@ pub(crate) fn resolve_env_vars_for_app(
         }
     }
 
-    vars
+    Ok(vars)
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -4096,7 +4108,7 @@ container = "web"
             needs: Default::default(),
         };
 
-        let vars = resolve_env_vars_for_app(&app_config, None, "testapp");
+        let vars = resolve_env_vars_for_app(&app_config, None, "testapp").unwrap();
         assert_eq!(vars.len(), 2);
         assert!(vars.contains(&"KEY_A=val_a".to_string()));
         assert!(vars.contains(&"KEY_B=val_b".to_string()));
@@ -4134,7 +4146,7 @@ container = "web"
             needs: Default::default(),
         };
 
-        let vars = resolve_env_vars_for_app(&app_config, Some(&store), "testapp");
+        let vars = resolve_env_vars_for_app(&app_config, Some(&store), "testapp").unwrap();
         assert_eq!(vars.len(), 3);
         assert!(vars.contains(&"KEY_A=val_a".to_string()));
         assert!(vars.contains(&"DB_URL=postgres://secret/db".to_string()));
@@ -4171,7 +4183,7 @@ container = "web"
             needs: Default::default(),
         };
 
-        let vars = resolve_env_vars_for_app(&app_config, Some(&store), "testapp");
+        let vars = resolve_env_vars_for_app(&app_config, Some(&store), "testapp").unwrap();
         // Only one entry for DB_URL, and it should be the secret value
         assert_eq!(vars.len(), 1);
         assert_eq!(vars[0], "DB_URL=secret-value");
@@ -4203,7 +4215,7 @@ container = "web"
             needs: Default::default(),
         };
 
-        let vars = resolve_env_vars_for_app(&app_config, None, "testapp");
+        let vars = resolve_env_vars_for_app(&app_config, None, "testapp").unwrap();
         assert_eq!(vars, vec!["KEY_A=val_a"]);
     }
 
@@ -5313,7 +5325,7 @@ container = "web"
             pre_swap: Some(hook.clone()),
         });
 
-        let app_env = resolve_env_vars_for_app(&app, Some(&store), "testapp");
+        let app_env = resolve_env_vars_for_app(&app, Some(&store), "testapp").unwrap();
         assert!(app_env.contains(&"DATABASE_URL=postgres://app:app_pw@pg/db".to_string()));
         assert!(app_env.contains(&"API_KEY=runtime-api-key".to_string()));
         assert!(
@@ -5457,6 +5469,43 @@ container = "web"
                 .unwrap()
                 .contains(&"create_and_start".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn recreate_fails_before_stop_on_unreadable_environment() {
+        for missing_file in [true, false] {
+            let mut app = recreate_app_config();
+            let tmp = tempfile::tempdir().unwrap();
+            if missing_file {
+                app.env_file = Some(crate::config::EnvFileConfig {
+                    path: tmp.path().join("missing"),
+                });
+            }
+            let h = HookHarness::new(app, Some(running_old_state()));
+            if !missing_file {
+                h.secrets.set("testapp", "BAD", "before").unwrap();
+                std::fs::write(h._tmp.path().join("secrets/testapp/BAD"), [0xff]).unwrap();
+            }
+            let docker = MockDocker::new();
+            let ctx = h.run(&docker, test_deploy_ctx()).await;
+            assert_eq!(ctx.status, DeployStatus::Failed);
+            let reason = if missing_file {
+                "[env_file_read_failed]"
+            } else {
+                "[secrets_read_failed]"
+            };
+            assert!(ctx.error.unwrap().starts_with(reason));
+            assert_eq!(docker.stop_only_count().load(Ordering::SeqCst), 0);
+            assert_eq!(docker.stop_count().load(Ordering::SeqCst), 0);
+            assert!(
+                !docker
+                    .call_log()
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "create_and_start")
+            );
+        }
     }
 
     #[tokio::test]

@@ -1486,25 +1486,14 @@ async fn handle_set_secrets(
         .cloned()
         .expect("app exists under app lock");
     for key in req.secrets.keys() {
-        reject_binding_secret(&app, key)?;
-        if let Err(msg) = validate_secret_key(key) {
-            return Err(AppError::BadRequest(format!(
-                "invalid secret key '{}': {msg}",
-                key
-            )));
-        }
+        validate_public_secret(&app, key)?;
     }
 
-    // Write each secret
-    let mut set_keys: Vec<String> = Vec::with_capacity(req.secrets.len());
-    for (key, value) in &req.secrets {
-        state
-            .secrets_store
-            .set(&name, key, value)
-            .map_err(|e| AppError::Internal(format!("failed to set secret: {e}")))?;
-        set_keys.push(key.clone());
-    }
-
+    state
+        .secrets_store
+        .set_batch(&name, &req.secrets)
+        .map_err(|e| AppError::Internal(format!("failed to set secrets: {e}")))?;
+    let mut set_keys: Vec<_> = req.secrets.into_keys().collect();
     set_keys.sort();
 
     info!(
@@ -1540,7 +1529,7 @@ async fn handle_remove_secret(
         .get(&name)
         .cloned()
         .expect("app exists under app lock");
-    reject_binding_secret(&app, &key)?;
+    validate_public_secret(&app, &key)?;
     let existed = state
         .secrets_store
         .remove(&name, &key)
@@ -1558,8 +1547,14 @@ async fn handle_remove_secret(
     Ok((StatusCode::OK, Json(serde_json::json!({"status": "ok"}))))
 }
 
-// ─── Deploy key handler ────────────────────────────────────────────────────────
-fn reject_binding_secret(app: &AppConfig, key: &str) -> Result<(), AppError> {
+fn validate_public_secret(app: &AppConfig, key: &str) -> Result<(), AppError> {
+    validate_secret_key(key)
+        .map_err(|msg| AppError::BadRequest(format!("invalid secret key '{key}': {msg}")))?;
+    if key.starts_with("__") {
+        return Err(AppError::BadRequest(
+            "secret keys starting with '__' are reserved — choose a different key".into(),
+        ));
+    }
     if app
         .needs
         .iter()
@@ -5918,6 +5913,37 @@ mod tests {
 
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn public_mutations_reject_reserved_and_invalid_keys_before_writing() {
+        let state = create_test_state();
+        let store = &state.secrets_store;
+        let original = store.set_deploy_key(APP_NAME).unwrap();
+        store.set(APP_NAME, "KEEP", "old").unwrap();
+        for key in ["__deploy_key", "__future", "bad-key"] {
+            let payload =
+                serde_json::json!({"secrets": {"KEEP": "changed", "NEW": "new", (key): "invalid"}});
+            for (method, suffix, body) in [
+                ("PUT", String::new(), Body::from(payload.to_string())),
+                ("DELETE", format!("/{key}"), Body::empty()),
+            ] {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(format!("/v1/apps/{APP_NAME}/secrets{suffix}"))
+                    .header("Authorization", auth_header(GLOBAL_SECRET))
+                    .header("Content-Type", "application/json")
+                    .body(body)
+                    .unwrap();
+                let response = build_router(state.clone()).oneshot(req).await.unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            }
+            assert_eq!(
+                store.get_all(APP_NAME).unwrap(),
+                HashMap::from([("KEEP".into(), "old".into())])
+            );
+            assert!(store.get_deploy_key(APP_NAME).unwrap().as_ref() == Some(&original));
+        }
     }
 
     #[tokio::test]

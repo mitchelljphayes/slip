@@ -572,18 +572,10 @@ pub(crate) async fn execute_preview_deploy_inner(
     let preview_app_name = format!("{app_name}-preview-{preview_id}");
 
     // Capture any existing preview state before overwriting (for redeploy cleanup).
-    let existing_container_id = shared
+    let previous = shared
         .preview_states
         .get(&state_key)
-        .and_then(|s| s.container_id.clone());
-    let existing_pod_name = shared
-        .preview_states
-        .get(&state_key)
-        .and_then(|s| s.pod_name.clone());
-    let existing_manifest_path = shared
-        .preview_states
-        .get(&state_key)
-        .and_then(|s| s.manifest_path.clone());
+        .map(|s| s.value().clone());
 
     // Record the deploy timestamp once so it's consistent.
     let deployed_at = Utc::now();
@@ -708,6 +700,22 @@ pub(crate) async fn execute_preview_deploy_inner(
     };
 
     let mut effective_config = merged.app.clone();
+    // Resolve before evicting any preview or tearing down the previous deployment.
+    let env_vars = match crate::deploy::resolve_env_vars_for_app(
+        &effective_config,
+        shared.secrets_store.as_ref(),
+        app_name,
+    ) {
+        Ok(vars) => vars,
+        Err(reason) => {
+            if let Some(old) = previous {
+                shared.preview_states.insert(state_key, old);
+            } else {
+                fail_preview(&shared.preview_states, &state_key);
+            }
+            return Err(DeployError::Message(reason.into()));
+        }
+    };
 
     // ── DOMAIN RESOLUTION ──────────────────────────────────────────────────────
     // Workers have no domain — skip resolution. HTTP apps must have a domain.
@@ -827,14 +835,14 @@ pub(crate) async fn execute_preview_deploy_inner(
 
     // ── REDEPLOY: tear down existing preview if already running ──────────────
     // Use the values captured before the initial state insert (at the top of this function).
-    if let Some(container_id) = existing_container_id {
+    if let Some(container_id) = previous.as_ref().and_then(|s| s.container_id.as_ref()) {
         tracing::info!(
             app = %app_name,
             preview_id = %preview_id,
             container_id = %container_id,
             "preview deploy: tearing down existing container for redeploy"
         );
-        if let Err(e) = runtime.stop_and_remove(&container_id).await {
+        if let Err(e) = runtime.stop_and_remove(container_id).await {
             tracing::warn!(
                 app = %app_name,
                 preview_id = %preview_id,
@@ -843,7 +851,12 @@ pub(crate) async fn execute_preview_deploy_inner(
             );
         }
     }
-    if let (Some(pod_name), Some(manifest)) = (existing_pod_name, existing_manifest_path) {
+    if let Some(PreviewState {
+        pod_name: Some(pod_name),
+        manifest_path: Some(manifest),
+        ..
+    }) = previous
+    {
         tracing::info!(
             app = %app_name,
             preview_id = %preview_id,
@@ -870,12 +883,6 @@ pub(crate) async fn execute_preview_deploy_inner(
 
     // ── START ─────────────────────────────────────────────────────────────────
     update_preview_deploy_status(&shared.preview_states, &state_key, DeployStatus::Starting);
-
-    let env_vars = crate::deploy::resolve_env_vars_for_app(
-        &effective_config,
-        shared.secrets_store.as_ref(),
-        app_name,
-    );
 
     // ── PREVIEW VOLUMES ───────────────────────────────────────────────────────
     // Derive isolated host paths for preview deploys to prevent data
@@ -2933,6 +2940,42 @@ max = {max}
 "#
         )
         .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn secret_failure_precedes_eviction_and_preserves_running_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docker = MockDocker::with_repo_config(make_preview_repo_config_with_max_toml(1));
+        let states = Arc::new(DashMap::new());
+        for id in ["pr-42", "pr-43"] {
+            states.insert(
+                format!("testapp:{id}"),
+                PreviewState {
+                    app: "testapp".into(),
+                    preview_id: id.into(),
+                    ..sample_preview_state()
+                },
+            );
+        }
+        let mut shared = make_shared(&tmp, test_app_config(), states.clone());
+        let root = tmp.path().join("secrets");
+        shared.secrets_store = Some(crate::secrets::SecretsStore::new(root.clone()).unwrap());
+        std::fs::write(root.join("testapp"), "wrong type").unwrap();
+        let err = execute_preview_deploy_inner(
+            shared,
+            &docker,
+            &MockCaddy::success(),
+            &MockHealth::passing(),
+            test_preview_ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("[secrets_read_failed]"));
+        assert_eq!(docker.stop_count().load(Ordering::SeqCst), 0);
+        assert_eq!(states.len(), 2);
+        let current = states.get("testapp:pr-42").unwrap();
+        assert_eq!(current.status, AppStatus::Running);
+        assert_eq!(current.container_id.as_deref(), Some("ctr-abc123"));
     }
 
     /// Deploying when max=2 and 2 existing previews → oldest is evicted.

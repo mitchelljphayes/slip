@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -91,6 +92,17 @@ pub fn validate_secret_key(key: &str) -> Result<(), String> {
 #[derive(Debug, Clone)]
 pub struct SecretsStore {
     base_path: PathBuf,
+    access: Arc<RwLock<()>>,
+}
+
+fn lock_failed<T>(_: std::sync::PoisonError<T>) -> ConfigError {
+    ConfigError::Internal("secret store lock poisoned; check storage and restart slipd".into())
+}
+
+struct PendingSecret {
+    target: PathBuf,
+    staged: PathBuf,
+    backup: Option<PathBuf>,
 }
 
 impl SecretsStore {
@@ -111,32 +123,47 @@ impl SecretsStore {
                 },
             )?;
         }
-        Ok(Self { base_path })
+        Ok(Self {
+            base_path,
+            access: Arc::default(),
+        })
+    }
+
+    fn app_dir(&self, app_name: &str) -> Result<Option<PathBuf>, ConfigError> {
+        let dir = self.base_path.join(app_name);
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => Ok(Some(dir)),
+            Ok(_) => Err(ConfigError::ReadFile {
+                path: dir,
+                source: std::io::Error::other("expected secret directory"),
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.base_path.is_dir() => {
+                Ok(None)
+            }
+            Err(source) => Err(ConfigError::ReadFile { path: dir, source }),
+        }
     }
 
     /// Ensure the per-app directory exists with 0o700 permissions, returning its path.
     fn ensure_app_dir(&self, app_name: &str) -> Result<PathBuf, ConfigError> {
-        let dir = self.base_path.join(app_name);
-        if !dir.exists() {
-            std::fs::create_dir_all(&dir).map_err(|e| ConfigError::WriteFile {
-                path: dir.clone(),
-                source: e,
-            })?;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(
-                |e| ConfigError::WriteFile {
-                    path: dir.clone(),
-                    source: e,
-                },
-            )?;
-            // Persist the namespace before its credentials are used by an
-            // external service; syncing only files inside it is insufficient.
-            std::fs::File::open(&self.base_path)
-                .and_then(|file| file.sync_all())
-                .map_err(|source| ConfigError::WriteFile {
-                    path: self.base_path.clone(),
-                    source,
-                })?;
+        if let Some(dir) = self.app_dir(app_name)? {
+            return Ok(dir);
         }
+        let dir = self.base_path.join(app_name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|source| ConfigError::WriteFile {
+                path: dir.clone(),
+                source,
+            })?;
+        // Persist the namespace before provisioning external resources.
+        std::fs::File::open(&self.base_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|source| ConfigError::WriteFile {
+                path: self.base_path.clone(),
+                source,
+            })?;
         Ok(dir)
     }
 
@@ -144,6 +171,7 @@ impl SecretsStore {
     ///
     /// Uses atomic write (temp file → rename) for consistency.
     pub fn set(&self, app_name: &str, key: &str, value: &str) -> Result<(), ConfigError> {
+        let _guard = self.access.write().map_err(lock_failed)?;
         let dir = self.ensure_app_dir(app_name)?;
         let target_path = dir.join(key);
         let temp_path = dir.join(format!(".{key}.{}.tmp", ulid::Ulid::new()));
@@ -172,10 +200,102 @@ impl SecretsStore {
         Ok(())
     }
 
+    /// The caller validates public keys and service ownership before staging.
+    pub(crate) fn set_batch(
+        &self,
+        app_name: &str,
+        values: &HashMap<String, String>,
+    ) -> Result<(), ConfigError> {
+        self.write_batch(app_name, values, std::fs::File::sync_all)
+    }
+
+    fn write_batch(
+        &self,
+        app_name: &str,
+        values: &HashMap<String, String>,
+        sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+    ) -> Result<(), ConfigError> {
+        use std::fs;
+        if values.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.access.write().map_err(lock_failed)?;
+        let dir = self.ensure_app_dir(app_name)?;
+        let stage = dir.join(format!(".batch-{}", ulid::Ulid::new()));
+        let error = |source| ConfigError::WriteFile {
+            path: dir.clone(),
+            source,
+        };
+        let directory = fs::File::open(&dir).map_err(error)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .map_err(error)?;
+        let mut pending = Vec::with_capacity(values.len());
+        let mut installed = 0;
+        let result = (|| -> std::io::Result<()> {
+            for (i, (key, value)) in values.iter().enumerate() {
+                let target = dir.join(key);
+                let staged = stage.join(format!("{i}.new"));
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&staged)?;
+                file.write_all(value.as_bytes())?;
+                file.sync_all()?;
+                // Keep the original inode available even if rollback follows ENOSPC.
+                let backup = match target.symlink_metadata() {
+                    Ok(meta) if meta.is_file() => {
+                        // Public keys cannot contain dots, so these cannot collide
+                        // with staged files and remain identifiable for recovery.
+                        let old = stage.join(key);
+                        fs::hard_link(&target, &old)?;
+                        Some(old)
+                    }
+                    Ok(_) => return Err(std::io::Error::other("expected a regular secret file")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e),
+                };
+                pending.push(PendingSecret {
+                    target,
+                    staged,
+                    backup,
+                });
+            }
+            for item in &pending {
+                fs::rename(&item.staged, &item.target)?;
+                installed += 1;
+            }
+            sync(&directory)
+        })();
+        if result.is_err() && installed > 0 {
+            let mut failed = false;
+            for item in pending[..installed].iter().rev() {
+                let restore = match &item.backup {
+                    Some(old) => fs::rename(old, &item.target),
+                    None => fs::remove_file(&item.target),
+                };
+                failed |= restore.is_err();
+            }
+            if failed || directory.sync_all().is_err() {
+                return Err(ConfigError::Internal(format!(
+                    "secret rollback incomplete; inspect retained batch at {}",
+                    stage.display()
+                )));
+            }
+        }
+        if let Err(e) = fs::remove_dir_all(&stage) {
+            tracing::warn!(path = %stage.display(), error = %e, "failed to clean up secret batch");
+        }
+        result.map_err(error)
+    }
+
     /// Get a single secret value by app name and key.
     ///
     /// Returns `Ok(None)` if the secret file does not exist.
     pub fn get(&self, app_name: &str, key: &str) -> Result<Option<String>, ConfigError> {
+        let _guard = self.access.read().map_err(lock_failed)?;
         let path = self.base_path.join(app_name).join(key);
         match std::fs::read_to_string(&path) {
             Ok(value) => Ok(Some(value)),
@@ -192,28 +312,35 @@ impl SecretsStore {
     /// Internal/reserved keys (prefixed with `__`) are filtered out so they
     /// never appear in API responses.
     pub fn list(&self, app_name: &str) -> Result<Vec<String>, ConfigError> {
-        let dir = self.base_path.join(app_name);
-        if !dir.is_dir() {
-            return Ok(Vec::new());
-        }
+        let _guard = self.access.read().map_err(lock_failed)?;
+        self.list_unlocked(app_name)
+    }
 
-        let mut keys: Vec<String> = std::fs::read_dir(&dir)
-            .map_err(|e| ConfigError::ReadFile {
-                path: dir.clone(),
-                source: e,
-            })?
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let name = entry.file_name().to_string_lossy().to_string();
-                // Skip dotfiles (e.g. temp files during writes)
-                // Skip internal/reserved keys (prefixed with `__`)
-                if name.starts_with('.') || name.starts_with("__") {
-                    None
-                } else {
-                    Some(name)
-                }
-            })
-            .collect();
+    fn list_unlocked(&self, app_name: &str) -> Result<Vec<String>, ConfigError> {
+        let Some(dir) = self.app_dir(app_name)? else {
+            return Ok(Vec::new());
+        };
+        let error = |source| ConfigError::ReadFile {
+            path: dir.clone(),
+            source,
+        };
+        let mut keys = Vec::new();
+        for entry in std::fs::read_dir(&dir).map_err(error)? {
+            let entry = entry.map_err(error)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| error(std::io::Error::other("invalid secret filename")))?;
+            if name.starts_with('.') || name.starts_with("__") {
+                continue;
+            }
+            if !entry.file_type().map_err(error)?.is_file() {
+                return Err(error(std::io::Error::other(
+                    "expected a regular secret file",
+                )));
+            }
+            keys.push(name);
+        }
 
         keys.sort();
         Ok(keys)
@@ -248,7 +375,11 @@ impl SecretsStore {
     /// Returns `true` if the secret existed and was removed, `false` if it
     /// was not found (idempotent).
     pub fn remove(&self, app_name: &str, key: &str) -> Result<bool, ConfigError> {
-        let path = self.base_path.join(app_name).join(key);
+        let _guard = self.access.write().map_err(lock_failed)?;
+        let Some(dir) = self.app_dir(app_name)? else {
+            return Ok(false);
+        };
+        let path = dir.join(key);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -260,12 +391,14 @@ impl SecretsStore {
     ///
     /// Used by the deploy injection code to merge secrets into env vars.
     pub fn get_all(&self, app_name: &str) -> Result<HashMap<String, String>, ConfigError> {
-        let keys = self.list(app_name)?;
+        let _guard = self.access.read().map_err(lock_failed)?;
+        let keys = self.list_unlocked(app_name)?;
         let mut result = HashMap::with_capacity(keys.len());
         for key in keys {
-            if let Some(value) = self.get(app_name, &key)? {
-                result.insert(key, value);
-            }
+            let path = self.base_path.join(app_name).join(&key);
+            let value = std::fs::read_to_string(&path)
+                .map_err(|source| ConfigError::ReadFile { path, source })?;
+            result.insert(key, value);
         }
         Ok(result)
     }
@@ -274,6 +407,7 @@ impl SecretsStore {
     ///
     /// Called when an app is deleted.
     pub fn remove_all(&self, app_name: &str) -> Result<(), ConfigError> {
+        let _guard = self.access.write().map_err(lock_failed)?;
         let dir = self.base_path.join(app_name);
         if !dir.exists() {
             return Ok(());
@@ -439,6 +573,63 @@ mod tests {
         let base = tmp.path().join("secrets");
         let store = SecretsStore::new(base).unwrap();
         (tmp, store)
+    }
+
+    #[test]
+    fn batch_rollback_restores_originals_and_removes_new_files() {
+        let (tmp, store) = make_store();
+        store.set("app", "OLD", "before").unwrap();
+        store.set("app", "OTHER", "untouched").unwrap();
+        let before = store.get_all("app").unwrap();
+        let changes = HashMap::from([
+            ("OLD".into(), "after".into()),
+            ("NEW".into(), "added".into()),
+        ]);
+        let reader = store.clone();
+        let result = store.write_batch("app", &changes, |_| {
+            // Fail after every rename, while even a cloned preview reader is excluded.
+            assert!(reader.access.try_read().is_err());
+            Err(std::io::Error::other("injected directory sync failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(store.get_all("app").unwrap(), before);
+        assert_eq!(
+            tmp.path().join("secrets/app").read_dir().unwrap().count(),
+            2
+        );
+        store.set_batch("app", &changes).unwrap();
+        assert_eq!(
+            reader.get("app", "OTHER").unwrap().as_deref(),
+            Some("untouched")
+        );
+        assert_eq!(reader.get("app", "OLD").unwrap().as_deref(), Some("after"));
+        assert_eq!(reader.get("app", "NEW").unwrap().as_deref(), Some("added"));
+    }
+
+    #[test]
+    fn batch_preparation_failure_preserves_previous_files() {
+        let (tmp, store) = make_store();
+        store.set("app", "OLD", "before").unwrap();
+        let dir = tmp.path().join("secrets/app");
+        std::fs::create_dir(dir.join("BROKEN")).unwrap();
+        let changes = HashMap::from([
+            ("OLD".into(), "after".into()),
+            ("BROKEN".into(), "bad".into()),
+        ]);
+        assert!(store.set_batch("app", &changes).is_err());
+        assert_eq!(store.get("app", "OLD").unwrap().as_deref(), Some("before"));
+        assert!(dir.join("BROKEN").is_dir());
+        assert!(store.get_all("app").is_err());
+        assert_eq!(dir.read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn malformed_store_is_not_an_empty_app() {
+        let (tmp, store) = make_store();
+        std::fs::write(tmp.path().join("secrets/app"), "wrong type").unwrap();
+        assert!(store.get_all("app").is_err());
+        std::fs::remove_dir_all(tmp.path().join("secrets")).unwrap();
+        assert!(store.get_all("app").is_err());
     }
 
     #[test]
