@@ -634,6 +634,42 @@ pub struct VolumeConfig {
     pub read_only: bool,
 }
 
+/// Typed, downward-only container security hardening (`[security]`).
+///
+/// Every field can only restrict privileges, never escalate them.
+/// Deliberately omits `privileged`, `cap_add`, and `network_mode: host`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppSecurityConfig {
+    /// Non-root user (`user[:group]` or `uid[:gid]`, e.g. `"1000:1000"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Mount the container root filesystem read-only.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Set `no-new-privileges:true` on the container.
+    #[serde(default)]
+    pub no_new_privileges: bool,
+    /// Linux capabilities to drop (e.g. `["ALL"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cap_drop: Vec<String>,
+    /// Tmpfs mounts in `<target>` or `<target>:<options>` form
+    /// (e.g. `"/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tmpfs: Vec<String>,
+}
+
+impl AppSecurityConfig {
+    /// Returns `true` when no security hardening fields are set.
+    pub fn is_empty(&self) -> bool {
+        self.user.is_none()
+            && !self.read_only
+            && !self.no_new_privileges
+            && self.cap_drop.is_empty()
+            && self.tmpfs.is_empty()
+    }
+}
+
 /// Per-application configuration loaded from `apps/<name>.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AppConfig {
@@ -647,6 +683,9 @@ pub struct AppConfig {
     pub env_file: Option<EnvFileConfig>,
     #[serde(default)]
     pub resources: ResourceConfig,
+    /// Typed, downward-only container security hardening (`[security]`).
+    #[serde(default, skip_serializing_if = "AppSecurityConfig::is_empty")]
+    pub security: AppSecurityConfig,
     #[serde(default)]
     pub network: NetworkConfig,
     /// Optional per-app preview configuration.
@@ -668,44 +707,59 @@ pub struct AppInfo {
     pub name: String,
     pub image: String,
     pub secret: Option<String>,
+    /// Optional exec-form argv override (e.g. `["node", "dist/jobs.cjs"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
 }
 
 /// A single route entry in the server-side routing config.
 ///
-/// The server provides the `hostname` (domain). The `port` is optional
-/// because the repo config may provide it instead.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Each route specifies either a `hostname` (served over `:443` on the `slip`
+/// Caddy server) or a fixed loopback `listen` address (served as plaintext HTTP
+/// on a dedicated `slip-listen-*` Caddy server). They are mutually exclusive.
+/// The `port` is optional because the repo config may provide it instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RouteEntry {
     /// Hostname/domain for this route (e.g. "api.example.com").
-    pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Fixed loopback HTTP-only Caddy listener address (e.g. "127.0.0.1:14889").
+    /// Mutually exclusive with `hostname` and `tls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
     /// Port to route to. If `None`, the port comes from the repo config.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     /// Explicit TLS strategy override for this route's hostname.
     ///
     /// When `None`, the route inherits the auto-internal classification
     /// (non-public TLD/IP literal → `internal`; public host → Caddy's
     /// default automatic HTTPS, untouched). When `Some`, the explicit
-    /// strategy wins over classification.
-    #[serde(default)]
+    /// strategy wins over classification. Cannot be set on a `listen` route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsStrategy>,
 }
 
 /// HTTP routing configuration.
 ///
 /// For HTTP apps (kind = "container" or "pod"), either `domain`/`port` (single
-/// route, backward compat) or `routes` (multi-route) must be configured.
+/// `:443` route), `listen`/`port` (single loopback HTTP listener), or `routes`
+/// (multi-route) must be configured.
 /// For worker apps (kind = "worker"), all fields are absent.
 ///
-/// When `routes` is non-empty, it takes precedence over `domain`/`port`.
+/// When `routes` is non-empty, it takes precedence over flat `domain`/`listen`/`port`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RoutingConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    #[serde(default)]
+    /// Fixed loopback HTTP-only Caddy listener address (e.g. "127.0.0.1:14889").
+    /// Mutually exclusive with `domain` and `tls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// Multiple routes for this app. Each entry has a hostname and optional port.
-    /// When non-empty, takes precedence over `domain`/`port`.
+    /// Multiple routes for this app. Each entry has a hostname or listen address
+    /// and optional port. When non-empty, takes precedence over flat fields.
     #[serde(default)]
     pub routes: Vec<RouteEntry>,
     /// Explicit TLS strategy override applied to all routes in this config.
@@ -713,7 +767,8 @@ pub struct RoutingConfig {
     /// When `Some`, this strategy is applied to every route's hostname unless
     /// an individual `RouteEntry.tls` overrides it. When `None`, each route
     /// falls through to auto-internal classification (absent TLS logic).
-    #[serde(default)]
+    /// Cannot be set when loopback `listen` routes are configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsStrategy>,
 }
 
@@ -721,15 +776,18 @@ impl RoutingConfig {
     /// Returns the effective routes for this config.
     ///
     /// If `routes` is non-empty, returns it directly.
-    /// Otherwise, if `domain` is set, returns a single `RouteEntry` from `domain`/`port`.
+    /// Otherwise, if `domain` or `listen` is set, returns a single `RouteEntry`.
     /// Otherwise returns an empty vec (worker app).
     pub fn effective_routes(&self) -> Vec<RouteEntry> {
         if !self.routes.is_empty() {
             return self.routes.clone();
         }
-        if let Some(ref domain) = self.domain {
+        let domain = self.domain.as_ref().filter(|d| !d.is_empty()).cloned();
+        let listen = self.listen.as_ref().filter(|l| !l.is_empty()).cloned();
+        if domain.is_some() || listen.is_some() {
             vec![RouteEntry {
-                hostname: domain.clone(),
+                hostname: domain,
+                listen,
                 port: self.port,
                 tls: self.tls,
             }]
@@ -737,6 +795,147 @@ impl RoutingConfig {
             vec![]
         }
     }
+}
+
+/// Parse and validate a loopback HTTP listener address (`routing.listen`).
+///
+/// Only loopback IP literals (`127.0.0.0/8` or `::1`) with a non-zero port are
+/// permitted. Public IPs, wildcard binds (`0.0.0.0:*`, `:*`), hostnames, and
+/// port 0 are rejected so plaintext HTTP is never exposed on public interfaces.
+pub fn parse_loopback_listen_addr(listen: &str) -> Result<SocketAddr, ConfigError> {
+    let addr: SocketAddr = listen.parse().map_err(|_| {
+        ConfigError::Internal(format!(
+            "invalid routing.listen '{listen}' — must be a loopback IP:port \
+             (e.g. \"127.0.0.1:14889\" or \"[::1]:14889\")"
+        ))
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(ConfigError::Internal(format!(
+            "routing.listen '{listen}' is not a loopback address — \
+             only loopback listeners (127.0.0.0/8 or ::1) are allowed \
+             to avoid exposing plaintext HTTP on public interfaces; \
+             use e.g. \"127.0.0.1:{}\"",
+            addr.port()
+        )));
+    }
+    if addr.port() == 0 {
+        return Err(ConfigError::Internal(format!(
+            "routing.listen '{listen}' must specify a non-zero port \
+             (e.g. \"127.0.0.1:14889\")"
+        )));
+    }
+    Ok(addr)
+}
+
+/// Validate routing configuration for a single app (fail-closed).
+///
+/// Enforces:
+/// - `domain`/`hostname` and `listen` are mutually exclusive.
+/// - `listen` must be a valid loopback `SocketAddr` with a non-zero port.
+/// - `tls` cannot be set on a `listen` route (loopback listeners are HTTP-only).
+/// - Each `[[routing.routes]]` entry must specify either `hostname` or `listen`.
+/// - No duplicate `listen` addresses within the same app.
+pub fn validate_app_routing(app_name: &str, routing: &RoutingConfig) -> Result<(), ConfigError> {
+    let flat_domain = routing.domain.as_deref().filter(|d| !d.is_empty());
+    let flat_listen = routing.listen.as_deref();
+
+    if let Some(listen) = flat_listen {
+        parse_loopback_listen_addr(listen)?;
+        if flat_domain.is_some() {
+            return Err(ConfigError::Internal(format!(
+                "app '{app_name}': routing.domain and routing.listen are mutually exclusive — \
+                 set either domain or listen (or use [[routing.routes]])"
+            )));
+        }
+        if routing.tls.is_some() {
+            return Err(ConfigError::Internal(format!(
+                "app '{app_name}': routing.tls cannot be set on a loopback listen route ('{listen}') — \
+                 loopback listeners serve plaintext HTTP with automatic_https disabled; \
+                 remove tls or use routing.domain instead"
+            )));
+        }
+    }
+
+    if !routing.routes.is_empty() {
+        let mut seen_listens = std::collections::HashSet::new();
+        for (i, route) in routing.routes.iter().enumerate() {
+            if route.hostname.as_deref() == Some("") {
+                return Err(ConfigError::Internal(format!(
+                    "app '{app_name}': routing.routes[{i}].hostname cannot be empty — \
+                     set a non-empty hostname or use listen instead"
+                )));
+            }
+            let has_host = route.hostname.as_deref().is_some_and(|h| !h.is_empty());
+            let has_listen = route.listen.is_some();
+
+            if has_host && has_listen {
+                return Err(ConfigError::Internal(format!(
+                    "app '{app_name}': routing.routes[{i}] sets both hostname and listen — \
+                     they are mutually exclusive"
+                )));
+            }
+            if !has_host && !has_listen {
+                return Err(ConfigError::Internal(format!(
+                    "app '{app_name}': routing.routes[{i}] must set either hostname or listen"
+                )));
+            }
+            if let Some(ref listen) = route.listen {
+                let addr = parse_loopback_listen_addr(listen)?;
+                if route.tls.is_some() || routing.tls.is_some() {
+                    return Err(ConfigError::Internal(format!(
+                        "app '{app_name}': tls cannot be set on loopback listen route \
+                         routing.routes[{i}] ('{listen}') — loopback listeners serve plaintext HTTP; \
+                         remove tls (or set tls only on individual hostname routes)"
+                    )));
+                }
+                if !seen_listens.insert(addr) {
+                    return Err(ConfigError::Internal(format!(
+                        "app '{app_name}': duplicate routing.listen address '{addr}' — \
+                         each loopback route must use a distinct loopback address:port"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Verify that none of `routing`'s loopback `listen` addresses conflict with
+/// any other app in `other_apps`.
+pub fn validate_unique_listen_addrs<'a>(
+    app_name: &str,
+    routing: &RoutingConfig,
+    other_apps: impl IntoIterator<Item = (&'a str, &'a AppConfig)>,
+) -> Result<(), ConfigError> {
+    let mut candidate_addrs = Vec::new();
+    for route in routing.effective_routes() {
+        if let Some(ref listen) = route.listen {
+            candidate_addrs.push(parse_loopback_listen_addr(listen)?);
+        }
+    }
+    if candidate_addrs.is_empty() {
+        return Ok(());
+    }
+
+    for (other_name, other_cfg) in other_apps {
+        if other_name == app_name {
+            continue;
+        }
+        for other_route in other_cfg.routing.effective_routes() {
+            if let Some(ref other_listen) = other_route.listen
+                && let Ok(other_addr) = parse_loopback_listen_addr(other_listen)
+                && candidate_addrs.contains(&other_addr)
+            {
+                return Err(ConfigError::Internal(format!(
+                    "duplicate routing.listen address '{other_addr}': \
+                     already claimed by app '{other_name}' (conflicts with app '{app_name}') — \
+                     assign a distinct loopback port"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Container health-check configuration.
@@ -840,10 +1039,15 @@ pub struct EnvFileConfig {
 }
 
 /// Container resource limits.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ResourceConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<String>,
+    /// Maximum number of processes/threads (`pids_limit > 0` when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_limit: Option<i64>,
 }
 
 /// Container network settings.
@@ -1010,6 +1214,278 @@ pub fn validate_pre_swap_hook(hook: &PreSwapHookConfig) -> Result<(), ConfigErro
     }
     Ok(())
 }
+
+// ─── Security, resource, and command validation ───────────────────────────────
+
+const BLOCKED_TMPFS_PREFIXES: &[&str] = &["/proc", "/sys", "/dev"];
+
+const ALLOWED_TMPFS_FLAGS: &[&str] = &[
+    "rw",
+    "ro",
+    "nosuid",
+    "nodev",
+    "noexec",
+    "noatime",
+    "nodiratime",
+    "relatime",
+    "strictatime",
+];
+
+/// Validate a single `<key>=<value>` or bare flag token from tmpfs mount options.
+fn validate_tmpfs_option(target: &str, tok: &str) -> Result<(), ConfigError> {
+    if tok.is_empty() {
+        return Err(ConfigError::Internal(format!(
+            "security.tmpfs options for '{target}' contain an empty option token"
+        )));
+    }
+
+    if let Some((key, val)) = tok.split_once('=') {
+        let valid = match key {
+            "size" => {
+                let num_part = val
+                    .strip_suffix(['k', 'm', 'g', 'K', 'M', 'G'])
+                    .unwrap_or(val);
+                !num_part.is_empty()
+                    && num_part.bytes().all(|b| b.is_ascii_digit())
+                    && num_part.parse::<u64>().is_ok_and(|n| n > 0)
+            }
+            "mode" => {
+                (3..=4).contains(&val.len()) && val.bytes().all(|b| (b'0'..=b'7').contains(&b))
+            }
+            "uid" | "gid" => {
+                !val.is_empty()
+                    && val.bytes().all(|b| b.is_ascii_digit())
+                    && val.parse::<u32>().is_ok()
+            }
+            "nr_inodes" | "nr_blocks" => {
+                !val.is_empty()
+                    && val.bytes().all(|b| b.is_ascii_digit())
+                    && val.parse::<u64>().is_ok_and(|n| n > 0)
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(ConfigError::Internal(format!(
+                "security.tmpfs option '{tok}' for '{target}' is not allowed"
+            )));
+        }
+        return Ok(());
+    }
+
+    if !ALLOWED_TMPFS_FLAGS.contains(&tok) {
+        return Err(ConfigError::Internal(format!(
+            "security.tmpfs flag '{tok}' for '{target}' is not allowed (allowed flags: {})",
+            ALLOWED_TMPFS_FLAGS.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Parse a `<target>` or `<target>:<options>` tmpfs specification.
+///
+/// Enforces canonical absolute paths (no trailing `/`, no `//`, no `.` or `..`,
+/// no pseudo-fs prefixes `/proc`, `/sys`, `/dev`) and validates every mount
+/// option against a strict downward-only allowlist.
+pub fn parse_tmpfs_entry(entry: &str) -> Result<(&str, &str), ConfigError> {
+    let (target, options) = match entry.split_once(':') {
+        Some((t, opts)) => {
+            if opts.is_empty() {
+                return Err(ConfigError::Internal(format!(
+                    "security.tmpfs entry '{entry}' has a trailing ':' with empty options"
+                )));
+            }
+            if opts.contains(':') {
+                return Err(ConfigError::Internal(format!(
+                    "security.tmpfs options for '{t}' must not contain ':'"
+                )));
+            }
+            (t, opts)
+        }
+        None => (entry, ""),
+    };
+
+    if !target.starts_with('/') {
+        return Err(ConfigError::Internal(format!(
+            "security.tmpfs target '{entry}' must be an absolute path starting with '/'"
+        )));
+    }
+    if target == "/" {
+        return Err(ConfigError::Internal(
+            "security.tmpfs target cannot be '/'".to_string(),
+        ));
+    }
+    if target.ends_with('/') {
+        return Err(ConfigError::Internal(format!(
+            "security.tmpfs target '{target}' must not have a trailing '/'"
+        )));
+    }
+    if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ConfigError::Internal(format!(
+            "security.tmpfs target '{target}' must not contain whitespace or control characters"
+        )));
+    }
+    for seg in target[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ConfigError::Internal(format!(
+                "security.tmpfs target '{target}' must be a canonical path without empty, '.', or '..' segments"
+            )));
+        }
+    }
+    for blocked in BLOCKED_TMPFS_PREFIXES {
+        if target == *blocked
+            || target
+                .strip_prefix(blocked)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Err(ConfigError::Internal(format!(
+                "security.tmpfs target '{target}' is blocked (matches '{blocked}')"
+            )));
+        }
+    }
+
+    if !options.is_empty() {
+        if options.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ConfigError::Internal(format!(
+                "security.tmpfs options for '{target}' must not contain whitespace or control characters"
+            )));
+        }
+        for tok in options.split(',') {
+            validate_tmpfs_option(target, tok)?;
+        }
+    }
+
+    Ok((target, options))
+}
+
+/// Validate a single POSIX user or group identifier (`uid` or name).
+///
+/// When `is_user` is true, root (`"root"` or numeric UID `0`) is rejected so
+/// `[security].user` can never escalate a container to root.
+fn validate_posix_id(part: &str, is_user: bool) -> Result<(), ConfigError> {
+    static POSIX_NAME_RE: OnceLock<Regex> = OnceLock::new();
+    let label = if is_user { "user" } else { "group" };
+
+    if part.is_empty() {
+        return Err(ConfigError::Internal(format!(
+            "security.user has an empty {label} component"
+        )));
+    }
+
+    if part.bytes().all(|b| b.is_ascii_digit()) {
+        let id = part.parse::<u32>().map_err(|_| {
+            ConfigError::Internal(format!("security.user {label} ID '{part}' overflows u32"))
+        })?;
+        if is_user && id == 0 {
+            return Err(ConfigError::Internal(
+                "security.user must be non-root (UID 0 is forbidden)".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let name_re = POSIX_NAME_RE
+        .get_or_init(|| Regex::new(r"^[a-zA-Z_][a-zA-Z0-9._-]*$").expect("valid posix regex"));
+    if !name_re.is_match(part) {
+        return Err(ConfigError::Internal(format!(
+            "security.user {label} '{part}' is invalid: expected non-negative integer ID or POSIX name matching ^[a-zA-Z_][a-zA-Z0-9._-]*$"
+        )));
+    }
+    if is_user && part == "root" {
+        return Err(ConfigError::Internal(
+            "security.user must be non-root ('root' is forbidden)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate downward-only container security configuration (`[security]`).
+pub fn validate_security_config(security: &AppSecurityConfig) -> Result<(), ConfigError> {
+    static CAP_RE: OnceLock<Regex> = OnceLock::new();
+
+    if let Some(ref user) = security.user {
+        let mut parts = user.split(':');
+        let user_part = parts.next().unwrap_or("");
+        let group_part = parts.next();
+        if parts.next().is_some() {
+            return Err(ConfigError::Internal(format!(
+                "security.user '{user}' must have at most one ':' separator (user[:group] or uid[:gid])"
+            )));
+        }
+        validate_posix_id(user_part, true)?;
+        if let Some(group) = group_part {
+            validate_posix_id(group, false)?;
+        }
+    }
+
+    let cap_re =
+        CAP_RE.get_or_init(|| Regex::new(r"^[A-Z][A-Z0-9_]*$").expect("valid capability regex"));
+    for cap in &security.cap_drop {
+        if cap == "CAP_ALL" {
+            return Err(ConfigError::Internal(
+                "security.cap_drop entry 'CAP_ALL' is invalid: use 'ALL' instead".to_string(),
+            ));
+        }
+        if !cap_re.is_match(cap) {
+            return Err(ConfigError::Internal(format!(
+                "security.cap_drop entry '{cap}' is invalid: expected uppercase capability name matching ^[A-Z][A-Z0-9_]*$ (e.g. 'ALL', 'NET_RAW')"
+            )));
+        }
+    }
+
+    let mut seen_targets = std::collections::HashSet::new();
+    for entry in &security.tmpfs {
+        let (target, _) = parse_tmpfs_entry(entry)?;
+        if !seen_targets.insert(target) {
+            return Err(ConfigError::Internal(format!(
+                "security.tmpfs contains duplicate mount target '{target}'"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate container resource limits (`[resources]`).
+pub fn validate_resource_config(resources: &ResourceConfig) -> Result<(), ConfigError> {
+    if let Some(pids_limit) = resources.pids_limit
+        && pids_limit <= 0
+    {
+        return Err(ConfigError::Internal(format!(
+            "resources.pids_limit must be greater than 0, got {pids_limit}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate optional exec-form `[app].command`.
+pub fn validate_app_command(command: Option<&[String]>) -> Result<(), ConfigError> {
+    if let Some(argv) = command {
+        if argv.is_empty() {
+            return Err(ConfigError::Internal(
+                "app.command must be non-empty when set (omit it to use the image default)"
+                    .to_string(),
+            ));
+        }
+        if argv[0].is_empty()
+            || argv[0].contains('\0')
+            || argv[0].contains('\n')
+            || argv[0].contains('\r')
+        {
+            return Err(ConfigError::Internal(
+                "app.command[0] must be a non-empty executable without NUL or newline characters"
+                    .to_string(),
+            ));
+        }
+        if argv.iter().any(|arg| arg.contains('\0')) {
+            return Err(ConfigError::Internal(
+                "app.command arguments must not contain NUL characters".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ─── TLS strategy validation ──────────────────────────────────────────────────
 
 /// Context for TLS strategy validation.
 pub struct ValidationCtx<'a> {
@@ -1395,6 +1871,20 @@ pub fn load_config_with_mode(
                 validate_pre_swap_hook(hook)?;
             }
 
+            // Validate routing (loopback listen addresses, mutual exclusion, TLS conflicts).
+            validate_app_routing(&app_cfg.app.name, &app_cfg.routing)?;
+
+            // Validate app command, resource limits, and security hardening.
+            validate_app_command(app_cfg.app.command.as_deref()).map_err(|e| {
+                ConfigError::Internal(format!("apps.{}.app.command: {e}", app_cfg.app.name))
+            })?;
+            validate_resource_config(&app_cfg.resources).map_err(|e| {
+                ConfigError::Internal(format!("apps.{}.resources: {e}", app_cfg.app.name))
+            })?;
+            validate_security_config(&app_cfg.security).map_err(|e| {
+                ConfigError::Internal(format!("apps.{}.security: {e}", app_cfg.app.name))
+            })?;
+
             // Validate TLS strategies on routing and route entries.
             if let Some(routing_tls) = &app_cfg.routing.tls {
                 validate_tls_strategy(routing_tls, None, &validation_ctx)?;
@@ -1402,12 +1892,13 @@ pub fn load_config_with_mode(
                 // route hostname is .ts.net (not just routes with explicit tls).
                 if *routing_tls == TlsStrategy::Tailscale {
                     for route in app_cfg.routing.effective_routes() {
-                        if !is_ts_net_host(&route.hostname) {
+                        if let Some(ref host) = route.hostname
+                            && !is_ts_net_host(host)
+                        {
                             return Err(ConfigError::Internal(format!(
                                 "tailscale strategy requires a *.ts.net host — \
                                  route '{host}' is not a Tailscale certificate domain; \
-                                 use 'internal' or 'acme' instead",
-                                host = route.hostname
+                                 use 'internal' or 'acme' instead"
                             )));
                         }
                     }
@@ -1415,9 +1906,16 @@ pub fn load_config_with_mode(
             }
             for route in &app_cfg.routing.routes {
                 if let Some(route_tls) = &route.tls {
-                    validate_tls_strategy(route_tls, Some(&route.hostname), &validation_ctx)?;
+                    validate_tls_strategy(route_tls, route.hostname.as_deref(), &validation_ctx)?;
                 }
             }
+
+            // Reject duplicate loopback listen addresses across apps.
+            validate_unique_listen_addrs(
+                &app_cfg.app.name,
+                &app_cfg.routing,
+                apps.iter().map(|(k, v)| (k.as_str(), v)),
+            )?;
 
             // Validate needs bindings (alias format, env conflicts, collisions).
             crate::needs::validate_needs(&app_cfg.needs, &app_cfg.env).map_err(|e| {
@@ -2452,9 +2950,15 @@ port = 3001
 "#;
         let cfg: AppConfig = toml::from_str(toml).unwrap();
         assert_eq!(cfg.routing.routes.len(), 2);
-        assert_eq!(cfg.routing.routes[0].hostname, "api.example.com");
+        assert_eq!(
+            cfg.routing.routes[0].hostname.as_deref(),
+            Some("api.example.com")
+        );
         assert_eq!(cfg.routing.routes[0].port, Some(3000));
-        assert_eq!(cfg.routing.routes[1].hostname, "admin.example.com");
+        assert_eq!(
+            cfg.routing.routes[1].hostname.as_deref(),
+            Some("admin.example.com")
+        );
         assert_eq!(cfg.routing.routes[1].port, Some(3001));
     }
 
@@ -2481,7 +2985,7 @@ port = 3000
         let cfg: AppConfig = toml::from_str(toml).unwrap();
         let effective = cfg.routing.effective_routes();
         assert_eq!(effective.len(), 1);
-        assert_eq!(effective[0].hostname, "new.example.com");
+        assert_eq!(effective[0].hostname.as_deref(), Some("new.example.com"));
         assert_eq!(effective[0].port, Some(3000));
     }
 
@@ -2503,7 +3007,7 @@ port = 3000
         let cfg: AppConfig = toml::from_str(toml).unwrap();
         let effective = cfg.routing.effective_routes();
         assert_eq!(effective.len(), 1);
-        assert_eq!(effective[0].hostname, "myapp.example.com");
+        assert_eq!(effective[0].hostname.as_deref(), Some("myapp.example.com"));
         assert_eq!(effective[0].port, Some(3000));
     }
 
@@ -2541,7 +3045,10 @@ hostname = "api.example.com"
 "#;
         let cfg: AppConfig = toml::from_str(toml).unwrap();
         assert_eq!(cfg.routing.routes.len(), 1);
-        assert_eq!(cfg.routing.routes[0].hostname, "api.example.com");
+        assert_eq!(
+            cfg.routing.routes[0].hostname.as_deref(),
+            Some("api.example.com")
+        );
         assert!(cfg.routing.routes[0].port.is_none());
     }
 
@@ -2702,7 +3209,7 @@ tls = "bogus-strategy"
     #[test]
     fn is_ts_net_host_false_for_non_ts_net() {
         assert!(!is_ts_net_host("deploy.example.com"));
-        assert!(!is_ts_net_host("arrakeen.test"));
+        assert!(!is_ts_net_host("node.test"));
         assert!(!is_ts_net_host("10.0.0.1"));
     }
 
@@ -3591,5 +4098,476 @@ command = ["echo", "ok"]
                 "expected invalid hook: {hook:?}"
             );
         }
+    }
+
+    // ── Loopback listen routing tests ────────────────────────────────────────
+
+    #[test]
+    fn parse_loopback_listen_addr_accepts_ipv4_and_ipv6_loopback() {
+        let v4 = parse_loopback_listen_addr("127.0.0.1:14889").unwrap();
+        assert_eq!(v4.to_string(), "127.0.0.1:14889");
+
+        let v4_alt = parse_loopback_listen_addr("127.0.0.2:8080").unwrap();
+        assert_eq!(v4_alt.to_string(), "127.0.0.2:8080");
+
+        let v6 = parse_loopback_listen_addr("[::1]:14889").unwrap();
+        assert_eq!(v6.to_string(), "[::1]:14889");
+    }
+
+    #[test]
+    fn parse_loopback_listen_addr_rejects_non_loopback_and_invalid() {
+        for bad in [
+            "0.0.0.0:14889",
+            "[::]:14889",
+            ":14889",
+            "203.0.113.10:14889",
+            "192.168.1.10:14889",
+            "localhost:14889",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "",
+            "not-an-addr",
+        ] {
+            assert!(
+                parse_loopback_listen_addr(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_listen_round_trip_single_and_multi_route() {
+        let single_toml = r#"
+[app]
+name = "tunneled"
+image = "ghcr.io/org/tunneled"
+
+[routing]
+listen = "127.0.0.1:14889"
+port = 3000
+
+[health]
+
+[deploy]
+"#;
+        let cfg: AppConfig = toml::from_str(single_toml).unwrap();
+        assert_eq!(cfg.routing.listen.as_deref(), Some("127.0.0.1:14889"));
+        assert!(cfg.routing.domain.is_none());
+        let effective = cfg.routing.effective_routes();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].listen.as_deref(), Some("127.0.0.1:14889"));
+        assert!(effective[0].hostname.is_none());
+        assert_eq!(effective[0].port, Some(3000));
+
+        // Round-trip through TOML serialization.
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let reparsed: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.routing.listen.as_deref(), Some("127.0.0.1:14889"));
+        assert_eq!(reparsed.routing.port, Some(3000));
+
+        let multi_toml = r#"
+[app]
+name = "multi"
+image = "ghcr.io/org/multi"
+
+[[routing.routes]]
+listen = "127.0.0.1:14889"
+port = 3000
+
+[[routing.routes]]
+listen = "[::1]:14890"
+port = 3001
+
+[health]
+
+[deploy]
+"#;
+        let multi: AppConfig = toml::from_str(multi_toml).unwrap();
+        validate_app_routing("multi", &multi.routing).unwrap();
+        let serialized_multi = toml::to_string_pretty(&multi).unwrap();
+        let reparsed_multi: AppConfig = toml::from_str(&serialized_multi).unwrap();
+        assert_eq!(reparsed_multi.routing.routes.len(), 2);
+        assert_eq!(
+            reparsed_multi.routing.routes[0].listen.as_deref(),
+            Some("127.0.0.1:14889")
+        );
+        assert_eq!(
+            reparsed_multi.routing.routes[1].listen.as_deref(),
+            Some("[::1]:14890")
+        );
+    }
+
+    #[test]
+    fn validate_app_routing_rejects_conflicts_and_tls_on_listen() {
+        // domain + listen mutually exclusive
+        let both = RoutingConfig {
+            domain: Some("app.example.com".to_string()),
+            listen: Some("127.0.0.1:14889".to_string()),
+            port: Some(3000),
+            ..Default::default()
+        };
+        assert!(
+            validate_app_routing("app", &both)
+                .unwrap_err()
+                .to_string()
+                .contains("mutually exclusive")
+        );
+
+        // tls on flat listen rejected
+        let tls_flat = RoutingConfig {
+            listen: Some("127.0.0.1:14889".to_string()),
+            port: Some(3000),
+            tls: Some(TlsStrategy::Internal),
+            ..Default::default()
+        };
+        assert!(
+            validate_app_routing("app", &tls_flat)
+                .unwrap_err()
+                .to_string()
+                .contains("tls")
+        );
+
+        // hostname + listen on same RouteEntry rejected
+        let route_both = RoutingConfig {
+            routes: vec![RouteEntry {
+                hostname: Some("a.example.com".to_string()),
+                listen: Some("127.0.0.1:14889".to_string()),
+                port: Some(3000),
+                tls: None,
+            }],
+            ..Default::default()
+        };
+        assert!(validate_app_routing("app", &route_both).is_err());
+
+        // neither hostname nor listen on RouteEntry rejected
+        let route_neither = RoutingConfig {
+            routes: vec![RouteEntry {
+                hostname: None,
+                listen: None,
+                port: Some(3000),
+                tls: None,
+            }],
+            ..Default::default()
+        };
+        assert!(validate_app_routing("app", &route_neither).is_err());
+
+        // tls on listen RouteEntry rejected
+        let route_tls = RoutingConfig {
+            routes: vec![RouteEntry {
+                hostname: None,
+                listen: Some("127.0.0.1:14889".to_string()),
+                port: Some(3000),
+                tls: Some(TlsStrategy::Internal),
+            }],
+            ..Default::default()
+        };
+        assert!(validate_app_routing("app", &route_tls).is_err());
+
+        // duplicate listen within same app (including canonical IPv6) rejected
+        let dup_same = RoutingConfig {
+            routes: vec![
+                RouteEntry {
+                    hostname: None,
+                    listen: Some("[::1]:14889".to_string()),
+                    port: Some(3000),
+                    tls: None,
+                },
+                RouteEntry {
+                    hostname: None,
+                    listen: Some("[0:0:0:0:0:0:0:1]:14889".to_string()),
+                    port: Some(3001),
+                    tls: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(
+            validate_app_routing("app", &dup_same)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+    }
+
+    #[test]
+    fn load_config_rejects_duplicate_listen_across_apps() {
+        let dir = setup_config_dir();
+        write_file(
+            dir.path(),
+            "slip.toml",
+            r#"
+[server]
+[caddy]
+[auth]
+secret = "s"
+[storage]
+"#,
+        );
+        std::fs::create_dir_all(dir.path().join("apps")).unwrap();
+        write_file(
+            dir.path(),
+            "apps/alpha.toml",
+            r#"
+[app]
+name = "alpha"
+image = "nginx:latest"
+
+[routing]
+listen = "127.0.0.1:14889"
+port = 80
+
+[health]
+[deploy]
+"#,
+        );
+        write_file(
+            dir.path(),
+            "apps/beta.toml",
+            r#"
+[app]
+name = "beta"
+image = "nginx:latest"
+
+[routing]
+listen = "127.0.0.1:14889"
+port = 80
+
+[health]
+[deploy]
+"#,
+        );
+
+        let err = load_config(dir.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate routing.listen"),
+            "expected duplicate listen error across apps, got: {err}"
+        );
+    }
+
+    // ── Security, pids_limit, and command validation + round-trip ────────────
+
+    #[test]
+    fn validate_security_config_accepts_valid_inputs() {
+        let sec = AppSecurityConfig {
+            user: Some("1000:1000".to_string()),
+            read_only: true,
+            no_new_privileges: true,
+            cap_drop: vec!["ALL".to_string(), "NET_RAW".to_string()],
+            tmpfs: vec![
+                "/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777,uid=1000,gid=1000,nr_inodes=4096"
+                    .to_string(),
+                "/run".to_string(),
+            ],
+        };
+        assert!(validate_security_config(&sec).is_ok());
+
+        for user in [
+            "nobody",
+            "node",
+            "node:node",
+            "app_user:app-group",
+            "1000",
+            "u.1:g_2",
+        ] {
+            let s = AppSecurityConfig {
+                user: Some(user.to_string()),
+                ..Default::default()
+            };
+            assert!(validate_security_config(&s).is_ok(), "user '{user}'");
+        }
+    }
+
+    #[test]
+    fn validate_security_config_rejects_invalid_inputs() {
+        for bad_user in [
+            "",
+            "root",
+            "root:root",
+            "0",
+            "0:0",
+            "00:1000",
+            "0:1000",
+            "-1",
+            ".",
+            "..",
+            "4294967296",
+            "1000:4294967296",
+            "1000:1000:extra",
+            "root user",
+            "1000\n",
+            "a\0b",
+            ":1000",
+            "1000:",
+        ] {
+            let s = AppSecurityConfig {
+                user: Some(bad_user.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                validate_security_config(&s).is_err(),
+                "expected invalid user '{bad_user}'"
+            );
+        }
+
+        for bad_cap in ["", "all", "CAP_ALL", "NET-RAW", "123", "NET RAW"] {
+            let s = AppSecurityConfig {
+                cap_drop: vec![bad_cap.to_string()],
+                ..Default::default()
+            };
+            assert!(
+                validate_security_config(&s).is_err(),
+                "expected invalid cap_drop '{bad_cap}'"
+            );
+        }
+
+        for bad_tmpfs in [
+            vec!["tmp"],
+            vec!["/"],
+            vec!["//tmp"],
+            vec!["/tmp/"],
+            vec!["/tmp/."],
+            vec!["/tmp/../etc"],
+            vec!["/proc"],
+            vec!["/proc/self"],
+            vec!["/sys"],
+            vec!["/dev/shm"],
+            vec!["/tmp with space"],
+            vec!["/tmp\n:rw"],
+            vec!["/tmp:"],
+            vec!["/tmp:rw:Z"],
+            vec!["/tmp:rw,,nosuid"],
+            vec!["/tmp:suid"],
+            vec!["/tmp:dev"],
+            vec!["/tmp:exec"],
+            vec!["/tmp:bind"],
+            vec!["/tmp:rshared"],
+            vec!["/tmp:context=unconfined_u:object_r:container_file_t:s0"],
+            vec!["/tmp:size=0"],
+            vec!["/tmp:mode=999"],
+            vec!["/tmp:rw\0"],
+            vec!["/tmp", "/tmp:size=64m"],
+        ] {
+            let s = AppSecurityConfig {
+                tmpfs: bad_tmpfs.into_iter().map(String::from).collect(),
+                ..Default::default()
+            };
+            assert!(
+                validate_security_config(&s).is_err(),
+                "expected invalid tmpfs {:?}",
+                s.tmpfs
+            );
+        }
+    }
+
+    #[test]
+    fn app_security_config_rejects_unknown_fields() {
+        for bad_toml in [
+            "[security]\nprivileged = true\n",
+            "[security]\ncap_add = [\"SYS_ADMIN\"]\n",
+            "[security]\nread_only_rootfs = true\n",
+            "[security]\nno_new_privs = true\n",
+        ] {
+            #[derive(Deserialize)]
+            struct Wrapper {
+                #[allow(dead_code)]
+                security: AppSecurityConfig,
+            }
+            assert!(
+                toml::from_str::<Wrapper>(bad_toml).is_err(),
+                "expected deny_unknown_fields to reject:\n{bad_toml}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_resource_and_command_inputs() {
+        assert!(
+            validate_resource_config(&ResourceConfig {
+                pids_limit: Some(64),
+                ..Default::default()
+            })
+            .is_ok()
+        );
+        for bad_pids in [0, -1, -100] {
+            assert!(
+                validate_resource_config(&ResourceConfig {
+                    pids_limit: Some(bad_pids),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+        }
+
+        assert!(validate_app_command(None).is_ok());
+        assert!(validate_app_command(Some(&["node".into(), "dist/jobs.cjs".into()])).is_ok());
+        assert!(validate_app_command(Some(&[])).is_err());
+        assert!(validate_app_command(Some(&[String::new()])).is_err());
+        assert!(validate_app_command(Some(&["sh\n-c".into()])).is_err());
+        assert!(validate_app_command(Some(&["sh\0".into()])).is_err());
+        assert!(validate_app_command(Some(&["node".into(), "a\0b".into()])).is_err());
+    }
+
+    #[test]
+    fn app_config_hardening_toml_round_trip_and_load_validation() {
+        let dir = setup_config_dir();
+        write_file(
+            dir.path(),
+            "slip.toml",
+            "[server]\n[caddy]\n[auth]\nsecret = \"s\"\n[storage]\n",
+        );
+
+        let app_toml = r#"
+[app]
+name = "jobs"
+image = "ghcr.io/org/jobs"
+command = ["node", "dist/jobs.cjs"]
+
+[health]
+
+[deploy]
+
+[resources]
+memory = "256m"
+pids_limit = 64
+
+[security]
+user = "1000:1000"
+read_only = true
+no_new_privileges = true
+cap_drop = ["ALL"]
+tmpfs = ["/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000"]
+"#;
+        let parsed: AppConfig = toml::from_str(app_toml).unwrap();
+        write_app_config(dir.path(), &parsed).unwrap();
+
+        let (_slip, apps) = load_config(dir.path()).unwrap();
+        let loaded = &apps["jobs"];
+        assert_eq!(
+            loaded.app.command.as_deref(),
+            Some(&["node".to_string(), "dist/jobs.cjs".to_string()][..])
+        );
+        assert_eq!(loaded.resources.pids_limit, Some(64));
+        assert_eq!(loaded.security, parsed.security);
+
+        // App without [security] does not emit a [security] section when written.
+        let mut minimal = parsed.clone();
+        minimal.app.name = "plain".to_string();
+        minimal.app.command = None;
+        minimal.resources.pids_limit = None;
+        minimal.security = AppSecurityConfig::default();
+        write_app_config(dir.path(), &minimal).unwrap();
+        let raw_plain = std::fs::read_to_string(dir.path().join("apps/plain.toml")).unwrap();
+        assert!(
+            !raw_plain.contains("[security]"),
+            "empty security config should be omitted from TOML:\n{raw_plain}"
+        );
+
+        // Invalid pids_limit fails load_config.
+        write_file(
+            dir.path(),
+            "apps/bad.toml",
+            "[app]\nname = \"bad\"\nimage = \"img\"\n[health]\n[deploy]\n[resources]\npids_limit = 0\n",
+        );
+        assert!(load_config(dir.path()).is_err());
     }
 }

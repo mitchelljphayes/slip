@@ -295,7 +295,7 @@ jobs:
 
 ### Option B: Pure-curl polling (no CLI required)
 
-For CI runners where installing the `slip` CLI is impractical, use this curl-based variant. It supersedes the hand-rolled snippet from the POI Australia field report (§8).
+For CI runners where installing the `slip` CLI is impractical, use this curl-based variant. It supersedes the hand-rolled snippet from the deployment field report (§8).
 
 ```yaml
 # .github/workflows/deploy-curl.yml
@@ -401,4 +401,4 @@ jobs:
 
 - `slip deploy --help` — CLI reference
 - `slip init` — scaffolds a `.github/workflows/deploy.yml` using `slip deploy --wait`
-- `docs/field-report-poi-australia.md` — background on why `--wait` exists (FN #3)
+- [Deployment field report, §3.11](deployment-field-report.md) — why CI needs visibility into deploy progress

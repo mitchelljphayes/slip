@@ -64,6 +64,9 @@ pub struct RepoConfig {
     /// repo-side declaration of what the app needs.
     #[serde(default)]
     pub needs: BTreeMap<String, crate::needs::Need>,
+    /// Typed, downward-only container security hardening (`[security]`).
+    #[serde(default)]
+    pub security: crate::config::AppSecurityConfig,
 }
 
 /// Basic application identity from the repo config.
@@ -77,6 +80,9 @@ pub struct RepoAppInfo {
     pub manifest: Option<String>,
     /// Container image (e.g. "ghcr.io/org/app"). Required for create-on-first-apply.
     pub image: Option<String>,
+    /// Optional exec-form argv override (e.g. `["node", "dist/jobs.cjs"]`).
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
 }
 
 fn default_app_kind() -> String {
@@ -107,10 +113,16 @@ pub struct RepoHealthConfig {
 
 /// A single route entry in the repo-side routing config.
 ///
-/// The repo declares which `port` and/or `container` to route to.
-/// The server provides the `hostname` (domain).
+/// The repo declares which `port` and/or `container` to route to, and may
+/// optionally specify `hostname` or a loopback `listen` address for `slip apply`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RepoRouteEntry {
+    /// Optional hostname/domain for this route (used by `slip apply`).
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// Optional fixed loopback HTTP-only Caddy listener address (e.g. "127.0.0.1:14889").
+    #[serde(default)]
+    pub listen: Option<String>,
     /// Port to route to.
     #[serde(default)]
     pub port: Option<u16>,
@@ -125,6 +137,8 @@ pub struct RepoRouteEntry {
 impl Default for RepoRouteEntry {
     fn default() -> Self {
         Self {
+            hostname: None,
+            listen: None,
             port: None,
             container: None,
             kind: default_route_kind(),
@@ -145,13 +159,18 @@ pub struct RepoRoutingConfig {
     /// Container kind for single-route shorthand: "http" (default) or "worker".
     #[serde(default = "default_route_kind")]
     pub kind: String,
-    /// Multiple routes for this app. Each entry has a port and optional container.
+    /// Multiple routes for this app. Each entry has a port and optional container,
+    /// hostname, or loopback listen address.
     /// When non-empty, takes precedence over `port`/`container`.
     #[serde(default)]
     pub routes: Vec<RepoRouteEntry>,
     /// Domain/hostname for the app (e.g. "myapp.example.com").
     /// Written by `slip init` template; used by `slip apply` for create-on-first-apply.
     pub domain: Option<String>,
+    /// Fixed loopback HTTP-only Caddy listener address (e.g. "127.0.0.1:14889").
+    /// Mutually exclusive with `domain`; used by `slip apply` for create/update.
+    #[serde(default)]
+    pub listen: Option<String>,
 }
 
 impl Default for RepoRoutingConfig {
@@ -162,6 +181,7 @@ impl Default for RepoRoutingConfig {
             kind: default_route_kind(),
             routes: Vec::new(),
             domain: None,
+            listen: None,
         }
     }
 }
@@ -178,6 +198,8 @@ impl RepoRoutingConfig {
         }
         if self.port.is_some() {
             vec![RepoRouteEntry {
+                hostname: self.domain.clone(),
+                listen: self.listen.clone(),
                 port: self.port,
                 container: self.container.clone(),
                 kind: self.kind.clone(),
@@ -191,14 +213,7 @@ impl RepoRoutingConfig {
 /// Default resource configuration from the repo config.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RepoDefaults {
-    pub resources: Option<RepoResourceConfig>,
-}
-
-/// Resource limits from the repo config.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct RepoResourceConfig {
-    pub memory: Option<String>,
-    pub cpus: Option<String>,
+    pub resources: Option<crate::config::ResourceConfig>,
 }
 
 /// Deploy configuration from the repo config.
@@ -227,7 +242,7 @@ pub struct PreviewConfig {
     #[serde(default, with = "option_duration_serde")]
     pub ttl: Option<Duration>,
     pub max: Option<u32>,
-    pub resources: Option<RepoResourceConfig>,
+    pub resources: Option<crate::config::ResourceConfig>,
     pub database: Option<PreviewDatabaseConfig>,
     pub hooks: Option<PreviewHooks>,
 }
@@ -674,10 +689,10 @@ port = 3000
     fn parse_repo_config_route_entry_kind_worker() {
         let toml = r#"
 [app]
-name = "stat-stream"
+name = "demo-stream"
 
 [[routing.routes]]
-hostname = "stat-stream.example.com"
+hostname = "demo-stream.example.com"
 port = 8000
 container = "web"
 kind = "http"
@@ -716,11 +731,11 @@ name = "myapp"
 
 [remote]
 server = "https://deploy.example.com"
-app = "poi"
+app = "web"
 "#;
         let cfg = parse_repo_config(toml.as_bytes()).unwrap();
         assert_eq!(cfg.remote.server, "https://deploy.example.com");
-        assert_eq!(cfg.remote.app, "poi");
+        assert_eq!(cfg.remote.app, "web");
     }
 
     #[test]
@@ -867,6 +882,43 @@ env_from_secrets = { DATABASE_URL = "MIGRATION_DATABASE_URL" }
                 .get("DATABASE_URL")
                 .map(String::as_str),
             Some("MIGRATION_DATABASE_URL")
+        );
+    }
+
+    #[test]
+    fn parse_repo_config_with_security_pids_limit_and_command() {
+        let toml = r#"
+[app]
+name = "jobs"
+command = ["node", "dist/jobs.cjs"]
+
+[defaults.resources]
+memory = "256m"
+pids_limit = 64
+
+[security]
+user = "1000:1000"
+read_only = true
+no_new_privileges = true
+cap_drop = ["ALL"]
+tmpfs = ["/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000"]
+"#;
+        let cfg = parse_repo_config(toml.as_bytes()).unwrap();
+        assert_eq!(
+            cfg.app.command.as_deref(),
+            Some(&["node".to_string(), "dist/jobs.cjs".to_string()][..])
+        );
+        assert_eq!(
+            cfg.defaults.resources.as_ref().and_then(|r| r.pids_limit),
+            Some(64)
+        );
+        assert_eq!(cfg.security.user.as_deref(), Some("1000:1000"));
+        assert!(cfg.security.read_only);
+        assert!(cfg.security.no_new_privileges);
+        assert_eq!(cfg.security.cap_drop, vec!["ALL"]);
+        assert_eq!(
+            cfg.security.tmpfs,
+            vec!["/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000"]
         );
     }
 }

@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::api::AppResponse;
-use crate::config::format_duration;
+use crate::config::{AppSecurityConfig, ResourceConfig, format_duration};
 use crate::repo_config::RepoConfig;
 
 // ─── Pushable subset ──────────────────────────────────────────────────────────
@@ -23,10 +23,14 @@ use crate::repo_config::RepoConfig;
 #[derive(Debug, Serialize)]
 struct Pushable {
     image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<Vec<String>>,
     domain: Option<String>,
+    listen: Option<String>,
     port: Option<u16>,
     health: PushableHealth,
-    resources: PushableResources,
+    resources: ResourceConfig,
+    security: AppSecurityConfig,
     deploy: PushableDeploy,
     env: BTreeMap<String, String>,
     volumes: Vec<PushableVolume>,
@@ -46,12 +50,6 @@ struct PushableHealth {
 }
 
 #[derive(Debug, Serialize)]
-struct PushableResources {
-    memory: Option<String>,
-    cpus: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
 struct PushableDeploy {
     strategy: Option<String>,
     drain_timeout_secs: Option<f64>,
@@ -67,7 +65,10 @@ struct PushableVolume {
 
 #[derive(Debug, Serialize)]
 struct PushableRoute {
-    hostname: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listen: Option<String>,
     port: Option<u16>,
 }
 
@@ -79,10 +80,76 @@ struct PushableNeed {
 
 // ─── Normalization ────────────────────────────────────────────────────────────
 
+fn repo_has_route_targets(cfg: &RepoConfig) -> bool {
+    !cfg.routing.routes.is_empty()
+        && cfg.routing.routes.iter().all(|r| {
+            r.kind != "worker"
+                && (r.hostname.as_deref().is_some_and(|h| !h.is_empty())
+                    || r.listen.as_deref().is_some_and(|l| !l.is_empty()))
+        })
+}
+
+fn repo_routes_to_json(cfg: &RepoConfig) -> Vec<Value> {
+    cfg.routing
+        .routes
+        .iter()
+        .map(|r| {
+            let mut obj = serde_json::Map::new();
+            if let Some(ref h) = r.hostname
+                && !h.is_empty()
+            {
+                obj.insert("hostname".to_string(), Value::String(h.clone()));
+            }
+            if let Some(ref l) = r.listen
+                && !l.is_empty()
+            {
+                obj.insert("listen".to_string(), Value::String(l.clone()));
+            }
+            if let Some(p) = r.port {
+                obj.insert("port".to_string(), Value::Number(p.into()));
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
 fn repo_pushable(cfg: &RepoConfig) -> Pushable {
+    let has_route_targets = repo_has_route_targets(cfg);
+    let (domain, listen, routes) = if has_route_targets {
+        (
+            None,
+            None,
+            cfg.routing
+                .routes
+                .iter()
+                .map(|r| PushableRoute {
+                    hostname: r.hostname.as_ref().filter(|h| !h.is_empty()).cloned(),
+                    listen: r.listen.as_ref().filter(|l| !l.is_empty()).cloned(),
+                    port: r.port,
+                })
+                .collect(),
+        )
+    } else {
+        (
+            cfg.routing
+                .domain
+                .as_ref()
+                .filter(|d| !d.is_empty())
+                .cloned(),
+            cfg.routing
+                .listen
+                .as_ref()
+                .filter(|l| !l.is_empty())
+                .cloned(),
+            Vec::new(),
+        )
+    };
+
     Pushable {
         image: cfg.app.image.clone(),
-        domain: cfg.routing.domain.clone(),
+        command: cfg.app.command.clone(),
+        domain,
+        listen,
         port: cfg.routing.port,
         health: PushableHealth {
             path: cfg.health.path.clone(),
@@ -96,14 +163,8 @@ fn repo_pushable(cfg: &RepoConfig) -> Pushable {
                 .as_ref()
                 .map(crate::status_expectation::StatusExpectation::canonical),
         },
-        resources: PushableResources {
-            memory: cfg
-                .defaults
-                .resources
-                .as_ref()
-                .and_then(|r| r.memory.clone()),
-            cpus: cfg.defaults.resources.as_ref().and_then(|r| r.cpus.clone()),
-        },
+        resources: cfg.defaults.resources.clone().unwrap_or_default(),
+        security: cfg.security.clone(),
         deploy: PushableDeploy {
             strategy: cfg.deploy.as_ref().and_then(|d| d.strategy.clone()),
             drain_timeout_secs: cfg
@@ -134,7 +195,7 @@ fn repo_pushable(cfg: &RepoConfig) -> Pushable {
                 read_only: v.read_only,
             })
             .collect(),
-        routes: Vec::new(), // repo doesn't carry hostname — routes are server-side
+        routes,
         needs: cfg
             .needs
             .iter()
@@ -151,7 +212,7 @@ fn repo_pushable(cfg: &RepoConfig) -> Pushable {
 }
 
 fn server_pushable(resp: &AppResponse) -> Pushable {
-    // Normalize domain/port defaults: "" and 0 mean "unset"
+    // Normalize domain/listen/port defaults: "" and 0 mean "unset"
     let port = if resp.port == 0 {
         None
     } else {
@@ -162,10 +223,13 @@ fn server_pushable(resp: &AppResponse) -> Pushable {
     } else {
         Some(resp.domain.clone())
     };
+    let listen = resp.listen.as_ref().filter(|l| !l.is_empty()).cloned();
 
     Pushable {
         image: Some(resp.image.clone()),
+        command: resp.command.clone(),
         domain,
+        listen,
         port,
         health: PushableHealth {
             path: resp.health.path.clone(),
@@ -179,10 +243,8 @@ fn server_pushable(resp: &AppResponse) -> Pushable {
                 .as_ref()
                 .map(crate::status_expectation::StatusExpectation::canonical),
         },
-        resources: PushableResources {
-            memory: resp.resources.memory.clone(),
-            cpus: resp.resources.cpus.clone(),
-        },
+        resources: resp.resources.clone(),
+        security: resp.security.clone(),
         deploy: PushableDeploy {
             strategy: Some(resp.deploy.strategy.clone()),
             drain_timeout_secs: Some(resp.deploy.drain_timeout.as_secs_f64()),
@@ -211,7 +273,8 @@ fn server_pushable(resp: &AppResponse) -> Pushable {
             .routes
             .iter()
             .map(|r| PushableRoute {
-                hostname: r.hostname.clone(),
+                hostname: r.hostname.as_ref().filter(|h| !h.is_empty()).cloned(),
+                listen: r.listen.as_ref().filter(|l| !l.is_empty()).cloned(),
                 port: r.port,
             })
             .collect(),
@@ -240,9 +303,17 @@ fn normalize_server_to_repo(repo: &Pushable, server: &mut Pushable) {
     if repo.image.is_none() {
         server.image = None;
     }
-    // Domain: if repo has None, server should also be None (unmanaged)
-    if repo.domain.is_none() {
+    // Routing targets (domain / listen / routes): if the repo specifies NONE of
+    // them, server-side routing is unmanaged (preserve without diffing). When
+    // the repo DOES specify any routing target, leave the server's routing
+    // fields intact so switching domain <-> listen or single <-> multi-route
+    // diffs cleanly.
+    let repo_manages_routing =
+        repo.domain.is_some() || repo.listen.is_some() || !repo.routes.is_empty();
+    if !repo_manages_routing {
         server.domain = None;
+        server.listen = None;
+        server.routes.clear();
     }
     // Port: if repo has None, server should also be None (no diff)
     if repo.port.is_none() {
@@ -267,13 +338,18 @@ fn normalize_server_to_repo(repo: &Pushable, server: &mut Pushable) {
     if repo.health.expect_status.is_none() {
         server.health.expect_status = None;
     }
-    // Resources: if repo has None, server should also be None
+    // Resources: memory and cpus are unmanaged when repo leaves them None.
+    // `pids_limit` uses full-replace/explicit-clear semantics (like env/needs)
+    // so removals appear in the diff and are never silently wiped.
     if repo.resources.memory.is_none() {
         server.resources.memory = None;
     }
     if repo.resources.cpus.is_none() {
         server.resources.cpus = None;
     }
+    // Security and command use full-replace/explicit-clear semantics (like env
+    // and needs): the repo is authoritative so removals appear in the diff and
+    // an unrelated apply never silently resets them without showing up in the diff.
     // Deploy: if repo has None, server should also be None
     if repo.deploy.strategy.is_none() {
         server.deploy.strategy = None;
@@ -478,7 +554,29 @@ pub fn render_human_diff(diff: &ApplyDiff, redact_env: bool) -> String {
     lines.join("\n")
 }
 
-/// Build a full `UpdateAppRequest` JSON payload from repo config fields.
+/// Build a PATCH against the observed server state, including PID limit removals.
+pub fn build_update_payload_for_server(repo: &RepoConfig, server: &AppResponse) -> Value {
+    let mut payload = build_update_payload(repo);
+    let current = &server.resources;
+    if current.pids_limit.is_some() {
+        if payload["resources"].get("pids_limit").is_none() {
+            payload["resources"]["pids_limit"] = Value::Null;
+        }
+    } else if let Some(Value::Object(resources)) = payload.get_mut("resources") {
+        // Older servers replace the entire resources object and ignore pids_limit.
+        // Carry forward unmanaged siblings when sending a partial update.
+        for (key, value) in [("memory", &current.memory), ("cpus", &current.cpus)] {
+            if let Some(value) = value {
+                resources
+                    .entry(key)
+                    .or_insert_with(|| Value::String(value.clone()));
+            }
+        }
+    }
+    payload
+}
+
+/// Build an `UpdateAppRequest` JSON payload from repo config fields.
 ///
 /// Uses full-replace semantics for env, volumes, and routes.
 pub fn build_update_payload(repo: &RepoConfig) -> Value {
@@ -489,9 +587,27 @@ pub fn build_update_payload(repo: &RepoConfig) -> Value {
         payload["image"] = Value::String(image.clone());
     }
 
-    // Domain
-    if let Some(ref domain) = repo.routing.domain {
-        payload["domain"] = Value::String(domain.clone());
+    // Command (explicit-clear: null clears server command, array sets it)
+    payload["command"] =
+        serde_json::to_value(&repo.app.command).expect("Option<Vec<String>> is serializable");
+
+    // Routing targets: only sent when explicitly declared in repo config so
+    // unrelated updates (e.g. env-only apply) preserve server-configured routes.
+    if repo_has_route_targets(repo) {
+        payload["routes"] = Value::Array(repo_routes_to_json(repo));
+    } else {
+        let domain = repo.routing.domain.as_deref().filter(|d| !d.is_empty());
+        let listen = repo.routing.listen.as_deref().filter(|l| !l.is_empty());
+        if let Some(d) = domain {
+            payload["domain"] = Value::String(d.to_string());
+        }
+        if let Some(l) = listen {
+            payload["listen"] = Value::String(l.to_string());
+        }
+        if domain.is_some() || listen.is_some() {
+            // Switching from multi-route to single-route clears server routes.
+            payload["routes"] = Value::Array(Vec::new());
+        }
     }
 
     // Port
@@ -533,17 +649,16 @@ pub fn build_update_payload(repo: &RepoConfig) -> Value {
         payload["health"] = h;
     }
 
-    // Resources
-    if let Some(ref res) = repo.defaults.resources {
-        let mut r = serde_json::json!({});
-        if let Some(ref mem) = res.memory {
-            r["memory"] = Value::String(mem.clone());
-        }
-        if let Some(ref cpus) = res.cpus {
-            r["cpus"] = Value::String(cpus.clone());
-        }
-        payload["resources"] = r;
+    // Even an empty object resets all limits on legacy servers.
+    if let Some(ref res) = repo.defaults.resources
+        && res != &ResourceConfig::default()
+    {
+        payload["resources"] = serde_json::to_value(res).expect("ResourceConfig is serializable");
     }
+
+    // Security (full replace: default empty config clears server hardening)
+    payload["security"] =
+        serde_json::to_value(&repo.security).expect("AppSecurityConfig is serializable");
 
     // Deploy: always send explicit hooks (full-replace semantics) so removing
     // [deploy.hooks.pre_swap] clears it on the server even when no other
@@ -624,24 +739,60 @@ pub fn build_update_payload(repo: &RepoConfig) -> Value {
 
 /// Build a `CreateAppRequest` JSON payload from repo config fields.
 ///
-/// Returns an error if required fields (`image`, `domain`) are missing.
-/// The repo config's `[app] image` and `[routing] domain` fields are used.
+/// Returns an error if required fields (`image`, and one of `domain`, `listen`,
+/// or `[[routing.routes]]`) are missing or invalid.
 pub fn build_create_payload(repo: &RepoConfig) -> Result<Value, String> {
     let image = repo.app.image.as_deref().unwrap_or("");
-    let domain = repo.routing.domain.as_deref().unwrap_or("");
+    let domain = repo.routing.domain.as_deref().filter(|d| !d.is_empty());
+    let listen = repo.routing.listen.as_deref().filter(|l| !l.is_empty());
+    let has_routes = repo_has_route_targets(repo);
 
     if image.is_empty() {
         return Err(format!(
             "cannot create app '{}': slip.toml is missing [app] image — \
-             add `image = \"ghcr.io/you/{}\"` (and [routing] domain) \
+             add `image = \"ghcr.io/you/{}\"` (and [routing] domain or listen) \
              or register the app first with the API",
             repo.app.name, repo.app.name
         ));
     }
-    if domain.is_empty() {
+    if domain.is_some() && listen.is_some() {
         return Err(format!(
-            "cannot create app '{}': slip.toml is missing [routing] domain — \
-             add `domain = \"{}.example.com\"` under [routing] \
+            "cannot create app '{}': [routing] sets both domain and listen — \
+             they are mutually exclusive",
+            repo.app.name
+        ));
+    }
+    if let Some(l) = listen {
+        crate::config::parse_loopback_listen_addr(l).map_err(|e| e.to_string())?;
+    }
+    if has_routes {
+        let mut seen_listen = std::collections::HashSet::new();
+        for (i, r) in repo.routing.routes.iter().enumerate() {
+            let has_host = r.hostname.as_deref().is_some_and(|h| !h.is_empty());
+            let listen_val = r.listen.as_deref().filter(|l| !l.is_empty());
+            if has_host && listen_val.is_some() {
+                return Err(format!(
+                    "cannot create app '{}': routing.routes[{i}] sets both hostname and listen — \
+                     they are mutually exclusive",
+                    repo.app.name
+                ));
+            }
+            if let Some(l) = listen_val {
+                let addr =
+                    crate::config::parse_loopback_listen_addr(l).map_err(|e| e.to_string())?;
+                if !seen_listen.insert(addr) {
+                    return Err(format!(
+                        "cannot create app '{}': duplicate routing.routes listen address '{addr}'",
+                        repo.app.name
+                    ));
+                }
+            }
+        }
+    }
+    if !has_routes && domain.is_none() && listen.is_none() {
+        return Err(format!(
+            "cannot create app '{}': slip.toml is missing [routing] domain (or listen / [[routing.routes]]) — \
+             add `domain = \"{}.example.com\"` or `listen = \"127.0.0.1:14889\"` under [routing] \
              or register the app first with the API",
             repo.app.name, repo.app.name
         ));
@@ -650,11 +801,25 @@ pub fn build_create_payload(repo: &RepoConfig) -> Result<Value, String> {
     let mut payload = serde_json::json!({
         "name": repo.app.name,
         "image": image,
-        "domain": domain,
     });
+
+    if has_routes {
+        payload["routes"] = Value::Array(repo_routes_to_json(repo));
+    } else {
+        if let Some(d) = domain {
+            payload["domain"] = Value::String(d.to_string());
+        }
+        if let Some(l) = listen {
+            payload["listen"] = Value::String(l.to_string());
+        }
+    }
 
     if let Some(port) = repo.routing.port {
         payload["port"] = Value::Number(port.into());
+    }
+
+    if let Some(ref command) = repo.app.command {
+        payload["command"] = serde_json::to_value(command).expect("Vec<String> is serializable");
     }
 
     // Health
@@ -693,14 +858,13 @@ pub fn build_create_payload(repo: &RepoConfig) -> Result<Value, String> {
 
     // Resources
     if let Some(ref res) = repo.defaults.resources {
-        let mut r = serde_json::json!({});
-        if let Some(ref mem) = res.memory {
-            r["memory"] = Value::String(mem.clone());
-        }
-        if let Some(ref cpus) = res.cpus {
-            r["cpus"] = Value::String(cpus.clone());
-        }
-        payload["resources"] = r;
+        payload["resources"] = serde_json::to_value(res).expect("ResourceConfig is serializable");
+    }
+
+    // Security
+    if !repo.security.is_empty() {
+        payload["security"] =
+            serde_json::to_value(&repo.security).expect("AppSecurityConfig is serializable");
     }
 
     // Deploy
@@ -784,6 +948,7 @@ mod tests {
                 kind: "container".to_string(),
                 manifest: None,
                 image: None,
+                command: None,
             },
             health: RepoHealthConfig::default(),
             routing: RepoRoutingConfig::default(),
@@ -794,6 +959,7 @@ mod tests {
             deploy: None,
             remote: crate::repo_config::RemoteConfig::default(),
             needs: BTreeMap::new(),
+            security: AppSecurityConfig::default(),
         };
         overrides(&mut cfg);
         cfg
@@ -804,11 +970,14 @@ mod tests {
             needs: Default::default(),
             name: "testapp".to_string(),
             image: "nginx:latest".to_string(),
+            command: None,
             domain: "testapp.example.com".to_string(),
+            listen: None,
             port: 8080,
             secret: None,
             env: HashMap::new(),
             resources: ResourceConfig::default(),
+            security: AppSecurityConfig::default(),
             network: crate::config::NetworkConfig::default(),
             health: HealthConfig::default(),
             deploy: DeployConfig::default(),
@@ -1542,5 +1711,355 @@ mod tests {
             .expect("deploy present")
             .apply_to(&mut applied2);
         assert!(applied2.pre_swap_hook().is_none());
+    }
+
+    // ── Loopback listen diff & payload tests ──────────────────────────────────
+
+    #[test]
+    fn env_only_apply_preserves_server_listen_and_routes() {
+        // Server has routing.listen configured; repo only changes env.
+        let repo = make_repo(|r| {
+            r.env.insert("LOG_LEVEL".to_string(), "info".to_string());
+        });
+        let server = make_server(|s| {
+            s.domain = String::new();
+            s.listen = Some("127.0.0.1:14889".to_string());
+        });
+
+        let diff = compute_diff(&repo, &server).unwrap();
+        assert!(diff.changed);
+        assert!(
+            diff.ops
+                .iter()
+                .all(|op| op.path().as_str().starts_with("/env")),
+            "env-only apply must not emit routing ops, got: {:?}",
+            diff.ops
+        );
+
+        let payload = build_update_payload(&repo);
+        assert!(payload.get("domain").is_none());
+        assert!(payload.get("listen").is_none());
+        assert!(payload.get("routes").is_none());
+    }
+
+    #[test]
+    fn diff_switch_domain_to_listen_and_back() {
+        // Switch domain -> listen
+        let repo_listen = make_repo(|r| {
+            r.routing.listen = Some("127.0.0.1:14889".to_string());
+            r.routing.port = Some(3000);
+        });
+        let server_domain = make_server(|s| {
+            s.domain = "app.example.com".to_string();
+            s.listen = None;
+            s.port = 3000;
+        });
+        let diff = compute_diff(&repo_listen, &server_domain).unwrap();
+        assert!(diff.changed);
+        assert!(
+            diff.ops.iter().any(|op| op.path() == "/listen"),
+            "switching domain->listen must diff /listen: {:?}",
+            diff.ops
+        );
+        assert!(
+            diff.ops.iter().any(|op| op.path() == "/domain"),
+            "switching domain->listen must diff /domain: {:?}",
+            diff.ops
+        );
+        let payload = build_update_payload(&repo_listen);
+        assert_eq!(payload["listen"], "127.0.0.1:14889");
+        assert!(payload.get("domain").is_none());
+        let parsed: crate::api::UpdateAppRequest =
+            serde_json::from_value(payload).expect("valid UpdateAppRequest");
+        assert_eq!(parsed.listen.as_deref(), Some("127.0.0.1:14889"));
+
+        // Switch listen -> domain
+        let repo_domain = make_repo(|r| {
+            r.routing.domain = Some("app.example.com".to_string());
+            r.routing.port = Some(3000);
+        });
+        let server_listen = make_server(|s| {
+            s.domain = String::new();
+            s.listen = Some("127.0.0.1:14889".to_string());
+            s.port = 3000;
+        });
+        let diff_back = compute_diff(&repo_domain, &server_listen).unwrap();
+        assert!(diff_back.changed);
+        assert!(diff_back.ops.iter().any(|op| op.path() == "/domain"));
+        assert!(diff_back.ops.iter().any(|op| op.path() == "/listen"));
+    }
+
+    #[test]
+    fn build_create_payload_with_listen_succeeds_and_deserializes() {
+        let repo = make_repo(|r| {
+            r.app.image = Some("ghcr.io/org/app:latest".to_string());
+            r.routing.listen = Some("127.0.0.1:14889".to_string());
+            r.routing.port = Some(3000);
+        });
+        let payload = build_create_payload(&repo).unwrap();
+        assert_eq!(payload["listen"], "127.0.0.1:14889");
+        assert!(payload.get("domain").is_none());
+        let parsed: crate::api::CreateAppRequest =
+            serde_json::from_value(payload).expect("valid CreateAppRequest");
+        assert_eq!(parsed.listen.as_deref(), Some("127.0.0.1:14889"));
+        assert!(parsed.domain.is_none());
+    }
+
+    #[test]
+    fn diff_multi_route_listen_routes() {
+        let repo = make_repo(|r| {
+            r.routing.routes = vec![crate::repo_config::RepoRouteEntry {
+                hostname: None,
+                listen: Some("127.0.0.1:14889".to_string()),
+                port: Some(3000),
+                container: None,
+                kind: "http".to_string(),
+            }];
+        });
+        let server = make_server(|s| {
+            s.domain = String::new();
+            s.listen = None;
+            s.routes = vec![crate::config::RouteEntry {
+                hostname: None,
+                listen: Some("127.0.0.1:14889".to_string()),
+                port: Some(3000),
+                tls: None,
+            }];
+        });
+        let diff = compute_diff(&repo, &server).unwrap();
+        assert!(
+            !diff.changed,
+            "matching multi-route listen should produce no diff, ops: {:?}",
+            diff.ops
+        );
+    }
+
+    #[test]
+    fn mixed_http_and_worker_routes_leave_server_routing_unmanaged() {
+        let repo = make_repo(|r| {
+            r.routing.routes = vec![
+                crate::repo_config::RepoRouteEntry {
+                    hostname: Some("demo-stream.example.com".to_string()),
+                    listen: None,
+                    port: Some(8000),
+                    container: Some("web".to_string()),
+                    kind: "http".to_string(),
+                },
+                crate::repo_config::RepoRouteEntry {
+                    hostname: None,
+                    listen: None,
+                    port: Some(0),
+                    container: Some("worker".to_string()),
+                    kind: "worker".to_string(),
+                },
+            ];
+            r.env.insert("LOG_LEVEL".to_string(), "debug".to_string());
+        });
+        let server = make_server(|s| {
+            s.domain = "demo-stream.example.com".to_string();
+            s.listen = None;
+        });
+
+        let diff = compute_diff(&repo, &server).unwrap();
+        assert!(diff.changed);
+        assert!(
+            diff.ops
+                .iter()
+                .all(|op| op.path().as_str().starts_with("/env")),
+            "mixed HTTP+worker pod routes must not emit routing ops, got: {:?}",
+            diff.ops
+        );
+        let payload = build_update_payload(&repo);
+        assert!(payload.get("routes").is_none());
+    }
+
+    #[test]
+    fn build_create_payload_validates_route_listen_addrs() {
+        let bad_repo = make_repo(|r| {
+            r.app.image = Some("ghcr.io/org/app:latest".to_string());
+            r.routing.routes = vec![crate::repo_config::RepoRouteEntry {
+                hostname: None,
+                listen: Some("0.0.0.0:14889".to_string()),
+                port: Some(3000),
+                container: None,
+                kind: "http".to_string(),
+            }];
+        });
+        let err = build_create_payload(&bad_repo).unwrap_err();
+        assert!(err.contains("loopback"), "unexpected error: {err}");
+
+        let dup_repo = make_repo(|r| {
+            r.app.image = Some("ghcr.io/org/app:latest".to_string());
+            r.routing.routes = vec![
+                crate::repo_config::RepoRouteEntry {
+                    hostname: None,
+                    listen: Some("127.0.0.1:14889".to_string()),
+                    port: Some(3000),
+                    container: None,
+                    kind: "http".to_string(),
+                },
+                crate::repo_config::RepoRouteEntry {
+                    hostname: None,
+                    listen: Some("127.0.0.1:14889".to_string()),
+                    port: Some(3001),
+                    container: None,
+                    kind: "http".to_string(),
+                },
+            ];
+        });
+        let err = build_create_payload(&dup_repo).unwrap_err();
+        assert!(err.contains("duplicate"), "unexpected error: {err}");
+    }
+
+    // ── Security, pids_limit, and command diff + payload tests ───────────────
+
+    fn sample_hardened_security() -> AppSecurityConfig {
+        AppSecurityConfig {
+            user: Some("1000:1000".to_string()),
+            read_only: true,
+            no_new_privileges: true,
+            cap_drop: vec!["ALL".to_string()],
+            tmpfs: vec!["/tmp:rw,nosuid,nodev,size=128m,uid=1000,gid=1000".to_string()],
+        }
+    }
+
+    #[test]
+    fn hardening_set_idempotent_and_remove_diff() {
+        let sec = sample_hardened_security();
+        let cmd = vec!["node".to_string(), "dist/jobs.cjs".to_string()];
+
+        // 1. Set all three on a blank server.
+        let repo = make_repo(|r| {
+            r.app.command = Some(cmd.clone());
+            r.defaults.resources = Some(ResourceConfig {
+                pids_limit: Some(64),
+                ..Default::default()
+            });
+            r.security = sec.clone();
+        });
+        let blank_server = make_server(|_| {});
+        let diff = compute_diff(&repo, &blank_server).unwrap();
+        assert!(diff.changed);
+        assert!(diff.ops.iter().any(|op| op.path() == "/command"));
+        assert!(
+            diff.ops
+                .iter()
+                .any(|op| op.path() == "/resources/pids_limit")
+        );
+        assert!(
+            diff.ops
+                .iter()
+                .any(|op| op.path().to_string().starts_with("/security/"))
+        );
+
+        // 2. Identical server state -> zero diff (idempotent).
+        let matching_server = make_server(|s| {
+            s.command = Some(cmd.clone());
+            s.resources.pids_limit = Some(64);
+            s.security = sec.clone();
+        });
+        let zero = compute_diff(&repo, &matching_server).unwrap();
+        assert!(!zero.changed, "expected zero diff, got {:?}", zero.ops);
+
+        // 3. Removing all three from slip.toml shows explicit diff ops and
+        //    emits explicit clear payload without touching unmanaged memory/cpus.
+        let env_only_repo = make_repo(|r| {
+            r.env.insert("FOO".to_string(), "bar".to_string());
+        });
+        let server_with_mem = make_server(|s| {
+            s.command = Some(cmd.clone());
+            s.resources = ResourceConfig {
+                memory: Some("512m".to_string()),
+                cpus: Some("1.0".to_string()),
+                pids_limit: Some(64),
+            };
+            s.security = sec.clone();
+        });
+        let remove_diff = compute_diff(&env_only_repo, &server_with_mem).unwrap();
+        assert!(remove_diff.changed);
+        assert!(remove_diff.ops.iter().any(|op| op.path() == "/command"));
+        assert!(
+            remove_diff
+                .ops
+                .iter()
+                .any(|op| op.path() == "/resources/pids_limit")
+        );
+        assert!(
+            remove_diff
+                .ops
+                .iter()
+                .any(|op| op.path().to_string().starts_with("/security/"))
+        );
+        // Unmanaged memory/cpus must NOT appear in diff or payload.
+        assert!(
+            !remove_diff
+                .ops
+                .iter()
+                .any(|op| op.path() == "/resources/memory" || op.path() == "/resources/cpus")
+        );
+
+        let update = build_update_payload_for_server(&env_only_repo, &server_with_mem);
+        assert_eq!(update["command"], Value::Null);
+        assert_eq!(update["resources"]["pids_limit"], Value::Null);
+        assert!(update["resources"].get("memory").is_none());
+        assert!(update["resources"].get("cpus").is_none());
+        assert_eq!(update["security"]["read_only"], false);
+        assert_eq!(update["security"]["no_new_privileges"], false);
+        let parsed: crate::api::UpdateAppRequest =
+            serde_json::from_value(update).expect("update payload deserializes");
+        assert_eq!(parsed.command, Some(None));
+        let res = parsed.resources.expect("resources patch present");
+        assert_eq!(res.memory, None);
+        assert_eq!(res.cpus, None);
+        assert_eq!(res.pids_limit, Some(None));
+        assert_eq!(parsed.security, Some(Some(AppSecurityConfig::default())));
+    }
+
+    #[test]
+    fn legacy_resource_replacement_preserves_unmanaged_limits() {
+        let server = make_server(|s| {
+            s.resources.memory = Some("512m".into());
+            s.resources.cpus = Some("1.0".into());
+        });
+        let mut repo = make_repo(|r| {
+            r.env.insert("FOO".into(), "bar".into());
+        });
+        let update = build_update_payload_for_server(&repo, &server);
+        assert!(update.get("resources").is_none());
+        repo.defaults.resources = Some(ResourceConfig {
+            pids_limit: Some(64),
+            ..Default::default()
+        });
+        let update = build_update_payload_for_server(&repo, &server);
+        assert_eq!(update["resources"]["memory"], "512m");
+        assert_eq!(update["resources"]["cpus"], "1.0");
+        assert_eq!(update["resources"]["pids_limit"], 64);
+    }
+
+    #[test]
+    fn build_create_payload_includes_security_pids_limit_and_command() {
+        let repo = make_repo(|r| {
+            r.app.image = Some("ghcr.io/org/jobs:v1".to_string());
+            r.app.command = Some(vec!["node".into(), "dist/jobs.cjs".into()]);
+            r.routing.domain = Some("jobs.example.com".to_string());
+            r.defaults.resources = Some(ResourceConfig {
+                memory: Some("256m".into()),
+                cpus: None,
+                pids_limit: Some(64),
+            });
+            r.security = sample_hardened_security();
+        });
+        let payload = build_create_payload(&repo).unwrap();
+        let parsed: crate::api::CreateAppRequest =
+            serde_json::from_value(payload).expect("create payload deserializes");
+        assert_eq!(
+            parsed.command.as_deref(),
+            Some(&["node".to_string(), "dist/jobs.cjs".to_string()][..])
+        );
+        assert_eq!(
+            parsed.resources.as_ref().and_then(|r| r.pids_limit),
+            Some(64)
+        );
+        assert_eq!(parsed.security, Some(sample_hardened_security()));
     }
 }

@@ -15,23 +15,19 @@ use bollard::container::{
     NetworkingConfig, RemoveContainerOptions, StartContainerOptions, StopContainerOptions,
 };
 use bollard::image::CreateImageOptions;
-use bollard::models::{
-    EndpointSettings, HostConfig, Mount, MountBindOptions, MountBindOptionsPropagationEnum,
-    MountTypeEnum, PortBinding,
-};
+use bollard::models::{EndpointSettings, HostConfig};
 use bollard::network::CreateNetworkOptions;
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 
-use crate::config::ResourceConfig;
 use crate::docker::{
-    extract_file_from_tar, extract_host_port, parse_cpu_limit, parse_memory_limit,
-    parse_timestamped, run_oneshot_bollard,
+    build_app_container_config, extract_file_from_tar, extract_host_port, parse_timestamped,
+    run_oneshot_bollard,
 };
 use crate::error::RuntimeError;
 use crate::runtime::{
-    ContainerInfo, LogStream, LogStreamItem, OneShotResult, OneShotSpec, PodInfo,
-    RegistryCredentials, RuntimeBackend,
+    ContainerInfo, ContainerStartOptions, LogStream, LogStreamItem, OneShotResult, OneShotSpec,
+    PodInfo, RegistryCredentials, RuntimeBackend,
 };
 
 /// Podman container runtime backend.
@@ -47,6 +43,21 @@ pub struct PodmanBackend {
 }
 
 impl PodmanBackend {
+    #[cfg(test)]
+    pub(crate) fn mock_http(url: &str) -> Self {
+        Self {
+            client: Docker::connect_with_http(url, 5, bollard::API_DEFAULT_VERSION).unwrap(),
+            podman_path: String::new(),
+            socket_path: String::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mock_cli(mut self, path: &Path) -> Self {
+        self.podman_path = path.display().to_string();
+        self
+    }
+
     /// Connect to the Podman socket.
     ///
     /// Tries these paths in order:
@@ -358,88 +369,22 @@ impl RuntimeBackend for PodmanBackend {
 
     fn create_and_start<'a>(
         &'a self,
-        app_name: &'a str,
-        image: &'a str,
-        tag: &'a str,
-        container_port: u16,
-        env_vars: Vec<String>,
-        network: &'a str,
-        resources: &'a ResourceConfig,
-        volumes: &'a [crate::merge::MergedVolume],
+        opts: ContainerStartOptions<'a>,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(String, u16), RuntimeError>> + Send + 'a>>
     {
-        let volumes = volumes.to_vec();
         Box::pin(async move {
-            let tag_prefix = if tag.len() >= 12 { &tag[..12] } else { tag };
-            let suffix = &ulid::Ulid::new().to_string()[..8];
-            let container_name = format!("slip-{app_name}-{tag_prefix}-{suffix}");
+            // Podman keeps its default log driver (journald/k8s-file) because
+            // Podman's Docker-compat API does not uniformly accept Docker's
+            // `json-file` / `max-file` log driver options.
+            let (container_name, config) = build_app_container_config(&opts, false)
+                .map_err(|e| RuntimeError::ContainerError(e.to_string()))?;
 
-            info!(container_name, image, tag, "creating container (podman)");
-
-            // Port bindings: container_port/tcp → 127.0.0.1 with ephemeral host port
-            // When container_port is 0 (worker apps), skip port binding entirely.
-            let port_bindings: Option<HashMap<String, Option<Vec<PortBinding>>>> =
-                if container_port == 0 {
-                    None
-                } else {
-                    let port_key = format!("{container_port}/tcp");
-                    let mut bindings: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
-                    bindings.insert(
-                        port_key.clone(),
-                        Some(vec![PortBinding {
-                            host_ip: Some("127.0.0.1".to_string()),
-                            host_port: None,
-                        }]),
-                    );
-                    Some(bindings)
-                };
-
-            let mut labels: HashMap<String, String> = HashMap::new();
-            labels.insert("slip.app".to_string(), app_name.to_string());
-            labels.insert("slip.tag".to_string(), tag.to_string());
-            labels.insert("slip.managed".to_string(), "true".to_string());
-
-            let memory = parse_memory_limit(&resources.memory);
-            let nano_cpus = parse_cpu_limit(&resources.cpus);
-
-            // Volume mounts (structured Mount API, not legacy Binds)
-            let mounts: Option<Vec<Mount>> = if volumes.is_empty() {
-                None
-            } else {
-                Some(
-                    volumes
-                        .iter()
-                        .map(|v| Mount {
-                            typ: Some(MountTypeEnum::BIND),
-                            source: Some(v.host_path.clone()),
-                            target: Some(v.mount_path.clone()),
-                            read_only: Some(v.read_only),
-                            bind_options: Some(MountBindOptions {
-                                propagation: Some(MountBindOptionsPropagationEnum::RPRIVATE),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        })
-                        .collect(),
-                )
-            };
-
-            let host_config = HostConfig {
-                port_bindings,
-                network_mode: Some(network.to_string()),
-                memory,
-                nano_cpus,
-                mounts,
-                ..Default::default()
-            };
-
-            let config: Config<String> = Config {
-                image: Some(format!("{image}:{tag}")),
-                env: Some(env_vars),
-                labels: Some(labels),
-                host_config: Some(host_config),
-                ..Default::default()
-            };
+            info!(
+                container_name,
+                image = opts.image,
+                tag = opts.tag,
+                "creating container (podman)"
+            );
 
             let create_opts = CreateContainerOptions {
                 name: container_name.clone(),
@@ -466,19 +411,19 @@ impl RuntimeBackend for PodmanBackend {
                 .await
                 .map_err(|e| RuntimeError::ContainerError(e.to_string()))?;
 
-            let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
-            if !running {
+            if !crate::docker::app_is_running(&info) {
                 warn!(
                     container_id,
                     "container is not running after start (podman)"
                 );
+                let _ = self.stop_and_remove(&container_id).await;
                 return Err(RuntimeError::ContainerNotRunning(container_id));
             }
 
-            let host_port = if container_port == 0 {
+            let host_port = if opts.container_port == 0 {
                 0
             } else {
-                extract_host_port(&info, container_port)
+                extract_host_port(&info, opts.container_port)
                     .map_err(|_| RuntimeError::NoPortAssigned)?
             };
             info!(
@@ -585,6 +530,37 @@ impl RuntimeBackend for PodmanBackend {
         })
     }
 
+    fn worker_started_cleanly<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<bool, RuntimeError>> + Send + 'a>> {
+        Box::pin(async move {
+            let info = self
+                .client
+                .inspect_container(id, None)
+                .await
+                .map_err(|e| RuntimeError::ContainerError(e.to_string()))?;
+            Ok(crate::docker::worker_started_cleanly(&info))
+        })
+    }
+
+    fn inspect_app<'a>(
+        &'a self,
+        id: &'a str,
+        app: &'a str,
+        tag: &'a str,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<crate::runtime::AppInspection, RuntimeError>> + Send + 'a>,
+    > {
+        Box::pin(crate::docker::inspect_app_bollard(
+            &self.client,
+            id,
+            app,
+            tag,
+            true,
+        ))
+    }
+
     fn container_is_running<'a>(
         &'a self,
         container_id: &'a str,
@@ -595,8 +571,7 @@ impl RuntimeBackend for PodmanBackend {
                 .inspect_container(container_id, None)
                 .await
                 .map_err(|e| RuntimeError::ContainerError(e.to_string()))?;
-            let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
-            Ok(running)
+            Ok(crate::docker::app_is_running(&info))
         })
     }
 
@@ -723,7 +698,10 @@ impl RuntimeBackend for PodmanBackend {
         Box<dyn std::future::Future<Output = Result<String, RuntimeError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            let url = format!("unix://{}", self.socket_path);
             let output = tokio::process::Command::new(&self.podman_path)
+                .arg("--url")
+                .arg(&url)
                 .args(["exec", container_id])
                 .args(command)
                 .output()
@@ -1560,8 +1538,8 @@ d53fabc12345
 abc123456789
 fff000111222
 ";
-        let info = parse_kube_play_output(output, "stat-stream-01abc").unwrap();
-        assert_eq!(info.name, "stat-stream-01abc");
+        let info = parse_kube_play_output(output, "demo-stream-01abc").unwrap();
+        assert_eq!(info.name, "demo-stream-01abc");
         assert_eq!(info.containers.len(), 3);
         assert_eq!(info.containers[0], "d53fabc12345");
         assert_eq!(info.containers[1], "abc123456789");

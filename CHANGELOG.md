@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
 ### Added
 
 - `slip secrets sync` copies explicitly selected 1Password Environment keys
@@ -21,6 +23,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all values first and attempt rollback on write failures.
 - Deploys and previews fail closed if app secrets or a configured env file
   cannot be read, before stopping existing workloads or evicting previews.
+
+## [0.2.5] - 2026-12-25
+
+### Added
+
+- **Container controls (#74, Brandon Cook).** Docker and Podman apps can set
+  `[app].command` as an argument array and limit the number of processes with
+  `pids_limit`. The optional `[security]` section supports a non-root user,
+  a read-only root filesystem, `no_new_privileges`, dropped capabilities,
+  and tmpfs mounts. These controls also apply to preview containers.
+- **Loopback HTTP routing (#75, Brandon Cook).** Set `routing.listen` to an
+  address such as `127.0.0.1:14889` to serve an app through Caddy without a
+  public domain. Individual `[[routing.routes]]` entries also accept `listen`.
+  Listeners require a unique IPv4 or IPv6 loopback address and port, and
+  cannot share a route with a hostname or TLS settings.
+
+### Changed
+
+- **Container restarts (#74, Brandon Cook).** Newly created app containers
+  use the `unless-stopped` restart policy. Preview containers use `no`.
+
+### Fixed
+
+- Reject workers that restart during startup before replacing the previous worker.
+- Preserve memory and CPU limits when `slip apply` updates older servers.
+- Use the previous image’s configuration during recreate fallback.
+- Honor Podman tmpfs ownership when both IDs match the configured container user.
+- Prevented Caddy route ID collisions between loopback listeners and apps
+  whose names start with `listen-` (#75).
+- Made listener swaps and removals atomic per app, preserving concurrent
+  Caddy edits. Switching to loopback now fails if Slip cannot remove the
+  public route (#75).
+
+## [0.2.1] - 2026-12-25
+
+- Keep the replacement running if the deploy deadline passes while draining
+  the previous container. Clean up failed candidates, including pods, and
+  attempt rollback if a recreate deployment times out.
+- Track the serving deployment separately from the latest failed attempt and
+  save the restored container and routes after a successful rollback.
+- Verify the current deployment before restoring its routes. With
+  `slipd --recover-stopped`, also try to restart previously active, owned
+  application containers and workers at daemon startup. See
+  [startup recovery](docs/getting-started.md#startup-recovery) before enabling it.
+- Replace deployment state files atomically and preserve the last applied
+  configuration when updating a deployment.
+- Restore each hostname to its own Caddy route slot during startup and
+  periodic reconciliation. Previously the last hostname could replace the first.
+- Preserve existing directory ownership when rerunning the installer, including
+  managed PostgreSQL data and application volumes.
+- Add the `pre_swap` one-shot deploy hook. It runs before starting the replacement
+  and is skipped on rollback. Use backwards-compatible migrations: switching
+  back to a previous image does not undo the hook's effects.
+
+Upgrading from 0.1.x? Follow the 0.2.0 database backup and migration notes below
+before starting the new daemon.
 
 ## [0.2.0] - 2026-12-07
 

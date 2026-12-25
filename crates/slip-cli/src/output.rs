@@ -30,7 +30,7 @@ pub struct NotImplemented {
 /// # Example
 ///
 /// ```ignore
-/// output::fail(output::NOT_FOUND, "app 'poi' not found", "run `slip apply` to register it");
+/// output::fail(output::NOT_FOUND, "app 'web' not found", "run `slip apply` to register it");
 /// ```
 pub fn fail(code: i32, message: &str, remedy: &str) -> ! {
     eprintln!("error: {message}");

@@ -405,6 +405,8 @@ struct AppResponse {
     name: String,
     image: String,
     domain: String,
+    #[serde(default)]
+    listen: Option<String>,
     port: u16,
 }
 
@@ -592,10 +594,18 @@ async fn apps_list(server: &str, token: &str) -> Result<(), anyhow::Error> {
         } else {
             app.image.clone()
         };
-        let domain = if app.domain.len() > 28 {
-            format!("{}...", &app.domain[..25])
+        let route_display = if app.domain.is_empty() {
+            app.listen
+                .as_deref()
+                .map(|l| format!("http://{l}"))
+                .unwrap_or_default()
         } else {
             app.domain.clone()
+        };
+        let domain = if route_display.len() > 28 {
+            format!("{}...", &route_display[..25])
+        } else {
+            route_display
         };
         println!(
             "{:<20} {:<40} {:<30} {:<6}",
@@ -1949,7 +1959,10 @@ struct HealthStatusJson {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RouteStatusJson {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listen: Option<String>,
     port: u16,
 }
 
@@ -2752,7 +2765,11 @@ fn print_detailed_status(app_name: &str, detail: &DetailedAppStatus) {
         println!();
         println!("  routes:");
         for r in &detail.routes {
-            println!("    {} → :{}", r.hostname, r.port);
+            if let Some(ref listen) = r.listen {
+                println!("    http://{listen} → :{}", r.port);
+            } else {
+                println!("    {} → :{}", r.hostname, r.port);
+            }
         }
     }
 
@@ -3042,7 +3059,9 @@ async fn apply_command(
                 return Ok(());
             }
             // Fall through to apply the diff below
-            return apply_diff(&client, server, token, app, &diff, &repo_config, json).await;
+            let payload =
+                slip_core::diff::build_update_payload_for_server(&repo_config, &server_response);
+            return apply_diff(&client, server, token, app, &diff, &payload, json).await;
         } else if !create_resp.status().is_success() {
             let status_code = create_resp.status();
             let text = create_resp.text().await.unwrap_or_default();
@@ -3112,7 +3131,8 @@ async fn apply_command(
     }
 
     // 8. Apply: print diff summary, then PATCH
-    apply_diff(&client, server, token, app, &diff, &repo_config, json).await
+    let payload = slip_core::diff::build_update_payload_for_server(&repo_config, &server_response);
+    apply_diff(&client, server, token, app, &diff, &payload, json).await
 }
 
 /// Apply a computed diff via PATCH.
@@ -3122,7 +3142,7 @@ async fn apply_diff(
     token: &str,
     app: &str,
     diff: &slip_core::diff::ApplyDiff,
-    repo_config: &slip_core::RepoConfig,
+    update_payload: &serde_json::Value,
     json: bool,
 ) -> Result<(), anyhow::Error> {
     if json {
@@ -3131,12 +3151,11 @@ async fn apply_diff(
         println!("{}", slip_core::diff::render_human_diff(diff, true));
     }
 
-    let update_payload = slip_core::diff::build_update_payload(repo_config);
     let patch_url = format!("{server}/v1/apps/{app}");
     let patch_resp = client
         .patch(&patch_url)
         .header("Authorization", format!("Bearer {token}"))
-        .json(&update_payload)
+        .json(update_payload)
         .send()
         .await
         .context("HTTP request failed")?;
