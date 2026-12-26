@@ -2347,6 +2347,7 @@ mod tests {
     fn required_dns_provider_from_caddy_tls() {
         let cfg = DoctorConfig {
             slip_toml: Some(slip_core::SlipConfig {
+                providers: Default::default(),
                 server: slip_core::ServerConfig::default(),
                 caddy: slip_core::CaddyConfig {
                     admin_api: String::from("http://localhost:2019"),
@@ -2379,6 +2380,7 @@ mod tests {
     fn required_dns_provider_from_deploy_tls_dns01() {
         let cfg = DoctorConfig {
             slip_toml: Some(slip_core::SlipConfig {
+                providers: Default::default(),
                 server: slip_core::ServerConfig::default(),
                 caddy: slip_core::CaddyConfig {
                     admin_api: String::from("http://localhost:2019"),
@@ -2471,6 +2473,7 @@ mod tests {
         let runner = FakeRunner::new().with("caddy", ok_out("http.handlers.reverse_proxy\n"));
         let cfg = DoctorConfig {
             slip_toml: Some(slip_core::SlipConfig {
+                providers: Default::default(),
                 server: slip_core::ServerConfig::default(),
                 caddy: slip_core::CaddyConfig {
                     admin_api: String::from("http://localhost:2019"),
@@ -2509,6 +2512,7 @@ mod tests {
         );
         let cfg = DoctorConfig {
             slip_toml: Some(slip_core::SlipConfig {
+                providers: Default::default(),
                 server: slip_core::ServerConfig::default(),
                 caddy: slip_core::CaddyConfig {
                     admin_api: String::from("http://localhost:2019"),
@@ -3151,6 +3155,7 @@ mod tests {
         tls: &str,
     ) -> slip_core::SlipConfig {
         slip_core::SlipConfig {
+            providers: Default::default(),
             server: slip_core::ServerConfig::default(),
             caddy: slip_core::CaddyConfig {
                 admin_api: String::from("http://localhost:2019"),

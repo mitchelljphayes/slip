@@ -1034,6 +1034,7 @@ fn e2e_slip_config(storage_path: std::path::PathBuf) -> slip_core::SlipConfig {
         AuthConfig, CaddyConfig, RegistriesConfig, RuntimeConfig, ServerConfig, StorageConfig,
     };
     slip_core::SlipConfig {
+        providers: Default::default(),
         server: ServerConfig::default(),
         caddy: CaddyConfig::default(),
         auth: AuthConfig {
@@ -2408,6 +2409,7 @@ fn build_podman_hook_deploy_state(
     deploy_timeout: std::time::Duration,
 ) -> std::sync::Arc<slip_core::AppState> {
     let config = slip_core::SlipConfig {
+        providers: Default::default(),
         server: slip_core::ServerConfig::default(),
         auth: slip_core::AuthConfig {
             secret: HOOK_TEST_AUTH_SECRET.to_string(),

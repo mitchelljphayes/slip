@@ -93,6 +93,7 @@ fn build_deploy_state(
     deploy_timeout: Duration,
 ) -> Arc<AppState> {
     let config = SlipConfig {
+        providers: Default::default(),
         server: ServerConfig::default(),
         auth: AuthConfig {
             secret: TEST_SECRET.to_string(),

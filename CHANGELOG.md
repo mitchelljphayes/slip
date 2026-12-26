@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-26
+
+- `slipd` can read a 1Password Environment at deploy time for a container or
+  worker. Bind each app to an Environment ID in the daemon config and supply
+  a read-only service account through a systemd credential. No sync is needed.
+- Run `slipd --check --check-provider APP` to verify access without deploying.
+  A failed read stops deployment before the existing workload is replaced.
+- Bound apps reject local secret uploads, previews and pod deployments.
+  Apps without a binding keep the previous local store and sync behaviour.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

@@ -179,7 +179,67 @@ slip deploy myapp sha-abc123f \
   --secret "$SLIP_SECRET"
 ```
 
-## Sync app secrets from 1Password
+## Read 1Password secrets at deploy time
+
+For an existing container or worker, install the 1Password CLI at `/usr/bin/op`
+on the daemon host. Use a version with `op environment secret list --reveal`
+(tested with CLI 2.44.0). Create a [service account](https://www.1password.dev/service-accounts/get-started)
+with read access only to the production Environments it needs.
+
+Store the token outside the app directories in a root-owned file with mode
+`0600`. Add this systemd override with `sudo systemctl edit slipd`:
+
+```ini
+[Service]
+LoadCredential=op-service-account-token:/etc/credstore/slip-op-token
+```
+
+In `/etc/slip/slip.toml`, bind the registered app `web` to its 26-character
+Environment ID. Only the daemon config grants access. An image, repo config
+or deploy request cannot select a different Environment.
+
+```toml
+[providers.1password.apps.web]
+environment = "abcdefghijklmnopqrstuvwxyz"
+keys = ["DATABASE_URL", "SESSION_SECRET"]
+```
+
+Replace the example ID. Omit `keys` to pass the whole Environment to the
+app. An explicit list requires every named key. Use a separate Environment
+per app: `op` reads the whole Environment even when Slip selects fewer keys.
+Treat anyone who can deploy an image or change a hook as having access to
+the selected values.
+
+Check access before restarting the daemon. This example assumes the daemon
+uses `/etc/slip/slipd.env` for configuration variables. Adjust or omit the
+`--env-file` argument for your installation.
+
+```sh
+sudo systemd-run --wait --pipe --collect \
+  -p LoadCredential=op-service-account-token:/etc/credstore/slip-op-token \
+  /usr/local/bin/slipd --check --env-file /etc/slip/slipd.env --check-provider web
+```
+
+After a successful check, restart `slipd` and deploy the app. Each deploy
+reads a fresh snapshot before stopping a running container. A failed read
+stops the deploy, with no fallback to local secrets. A container restart
+alone uses the previous values. Restart `slipd` after replacing the service
+account token.
+
+Provider values override matching app environment variables. The pre-swap
+hook uses the same snapshot. Keys listed as hook-only sources stay out of
+the app container. Slip does not copy provider values into its local store.
+Container administrators can still inspect the runtime environment.
+
+Bound apps cannot accept `slip secrets set` or sync uploads. Local secrets
+remain on disk until you remove them. Check the deployment before removing
+old keys. To return to local secrets, remove the binding, restart `slipd`,
+check the local values and redeploy. Remove the binding before deleting the app.
+
+Previews cannot use production bindings. Pods cannot use them either because
+Slip saves rendered pod manifests on disk.
+
+## Copy secrets into the local store instead
 
 Install a trusted `op` with `environment secret get` (available in 2.44.0),
 sign in, and copy the 26-character Environment ID from 1Password. Choose the

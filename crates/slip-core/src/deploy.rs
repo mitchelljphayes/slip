@@ -1,6 +1,6 @@
 //! Deploy orchestrator — the state machine that coordinates a full blue-green deploy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -476,7 +476,17 @@ pub(crate) async fn execute_deploy_inner(
     };
     let result = tokio::time::timeout(
         timeout_dur,
-        rollout(&shared, runtime, caddy, health, ctx, &mut plan),
+        rollout(
+            &shared,
+            runtime,
+            caddy,
+            health,
+            ctx,
+            &mut plan,
+            async |binding: &crate::config::EnvironmentBinding| {
+                crate::onepassword::read(&binding.environment, &binding.keys).await
+            },
+        ),
     )
     .await;
 
@@ -683,6 +693,9 @@ async fn rollout(
     health: &dyn HealthCheck,
     ctx: &mut DeployContext,
     plan: &mut RolloutPlan,
+    read_environment: impl AsyncFnOnce(
+        &crate::config::EnvironmentBinding,
+    ) -> Result<BTreeMap<String, String>, String>,
 ) {
     let app_name = ctx.app.clone();
     let app_config = match shared.apps.read().await.get(&app_name) {
@@ -771,14 +784,50 @@ async fn rollout(
         None => app_config.clone(),
     };
 
-    let mut env_vars =
-        match resolve_env_vars_for_app(&effective_config, shared.secrets_store, &app_name) {
-            Ok(vars) => vars,
+    let is_pod = merged.as_ref().is_some_and(|m| m.kind == "pod");
+    let binding = shared.config.providers.onepassword.apps.get(&app_name);
+    let secrets = if let Some(binding) = binding {
+        if is_pod {
+            ctx.fail("[secrets_read_failed] 1Password is unavailable for pods because rendered manifests persist on disk; remove the provider binding");
+            return;
+        }
+        let values = match read_environment(binding).await {
+            Ok(values) => values,
+            Err(reason) => {
+                ctx.fail(&format!("[secrets_read_failed] {reason}"));
+                return;
+            }
+        };
+        for (alias, need) in &effective_config.needs {
+            for key in need.env_keys(alias) {
+                if values.contains_key(&key)
+                    || effective_config
+                        .deploy
+                        .pre_swap_hook()
+                        .is_some_and(|hook| hook.env_from_secrets.contains_key(&key))
+                {
+                    ctx.fail(&format!("[binding_failed] '{key}' is managed by need '{alias}'; remove the conflicting 1Password key or hook mapping"));
+                    return;
+                }
+            }
+        }
+        values.into_iter().collect()
+    } else {
+        match local_secrets(shared.secrets_store, &app_name) {
+            Ok(values) => values,
             Err(reason) => {
                 ctx.fail(reason);
                 return;
             }
-        };
+        }
+    };
+    let mut env_vars = match app_environment(&effective_config, &secrets, &app_name) {
+        Ok(vars) => vars,
+        Err(reason) => {
+            ctx.fail(reason);
+            return;
+        }
+    };
 
     // Reconcile before starting (or stopping, for recreate) any app container.
     // Only the applied server declarations are authoritative, never stale image
@@ -821,9 +870,7 @@ async fn rollout(
         env_vars.push(format!("{key}={value}"));
     }
 
-    // Determine if this is a pod or container deploy.
-    let is_pod = merged.as_ref().map(|m| m.kind == "pod").unwrap_or(false);
-    let is_worker = merged.as_ref().map(|m| m.kind == "worker").unwrap_or(false);
+    let is_worker = merged.as_ref().is_some_and(|m| m.kind == "worker");
 
     // ── ROUTING GUARD ─────────────────────────────────────────────────────────
     // HTTP (non-worker) apps must have a valid, reachable route.
@@ -888,6 +935,7 @@ async fn rollout(
             hook,
             &merged,
             &env_vars,
+            &secrets,
             &app_name,
         )
         .await
@@ -1019,36 +1067,25 @@ async fn restore_routes(
 ///
 /// Starts with the resolved app environment (including service bindings, minus
 /// hook-only secret keys) and overlays each `TARGET_ENV = "SECRET_KEY"` entry
-/// from `SecretsStore`. Fails closed with `[hook_secret_missing]` if any
+/// from the deploy snapshot. Fails closed with `[hook_secret_missing]` if any
 /// referenced secret key is absent.
-pub(crate) fn resolve_hook_env_vars(
+fn resolve_hook_env_vars(
     base_env: &[String],
     hook: &crate::config::PreSwapHookConfig,
-    secrets_store: Option<&crate::secrets::SecretsStore>,
+    secrets: &HashMap<String, String>,
     app_name: &str,
+    provider: bool,
 ) -> Result<Vec<String>, String> {
     let mut hook_env = base_env.to_vec();
     for (target_env, secret_key) in &hook.env_from_secrets {
-        let secret_val = match secrets_store {
-            Some(store) => match store.get(app_name, secret_key) {
-                Ok(Some(v)) => v,
-                Ok(None) => {
-                    return Err(format!(
-                        "[hook_secret_missing] pre_swap hook secret '{secret_key}' (mapped to '{target_env}') is not set for app '{app_name}' — run `slip secrets set {app_name} {secret_key}=<value>` and retry"
-                    ));
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "[hook_secret_missing] failed to read secret '{secret_key}' for pre_swap hook on app '{app_name}': {e}"
-                    ));
-                }
-            },
-            None => {
-                return Err(format!(
-                    "[hook_secret_missing] pre_swap hook secret '{secret_key}' (mapped to '{target_env}') is not set for app '{app_name}' — run `slip secrets set {app_name} {secret_key}=<value>` and retry"
-                ));
-            }
-        };
+        let secret_val = secrets.get(secret_key).ok_or_else(|| {
+            let remedy = if provider {
+                "check the 1Password Environment and configured keys".to_string()
+            } else {
+                format!("run `slip secrets set {app_name} {secret_key}=<value>`")
+            };
+            format!("[hook_secret_missing] pre_swap hook secret '{secret_key}' (mapped to '{target_env}') is not set for app '{app_name}'; {remedy} and retry")
+        })?;
 
         let prefix = format!("{target_env}=");
         hook_env.retain(|entry| !entry.starts_with(&prefix));
@@ -1071,9 +1108,16 @@ async fn run_pre_swap_hook(
     hook: &crate::config::PreSwapHookConfig,
     merged: &Option<crate::merge::MergedConfig>,
     app_env_vars: &[String],
+    secrets: &HashMap<String, String>,
     app_name: &str,
 ) -> bool {
-    let hook_env = match resolve_hook_env_vars(app_env_vars, hook, shared.secrets_store, app_name) {
+    let provider = shared
+        .config
+        .providers
+        .onepassword
+        .apps
+        .contains_key(app_name);
+    let hook_env = match resolve_hook_env_vars(app_env_vars, hook, secrets, app_name, provider) {
         Ok(env) => env,
         Err(reason) => {
             ctx.fail(&reason);
@@ -1131,6 +1175,10 @@ async fn run_pre_swap_hook(
                 format_duration(duration)
             );
             ctx.fail(&reason);
+            false
+        }
+        Err(_) if provider => {
+            ctx.fail("[hook_failed] pre_swap hook failed to run; check the hook command and container runtime");
             false
         }
         Err(e) => {
@@ -1201,6 +1249,17 @@ async fn start_container_candidate(
                 ctx.new_port = Some(port);
             }
             // Workers: current_port stays None
+        }
+        Err(_)
+            if shared
+                .config
+                .providers
+                .onepassword
+                .apps
+                .contains_key(app_name) =>
+        {
+            ctx.fail("[container_start_failed] container start failed; check the image and container runtime");
+            return;
         }
         Err(e) => {
             ctx.fail(&format!(
@@ -1515,7 +1574,7 @@ async fn rollback_recreate_container(
     health: &dyn HealthCheck,
     ctx: &mut DeployContext,
     mut previous: AppRuntimeState,
-    recovery: RecreateRecovery,
+    mut recovery: RecreateRecovery,
 ) {
     let app_name = ctx.app.clone();
     let server = &recovery.server;
@@ -1595,6 +1654,14 @@ async fn rollback_recreate_container(
         let effective_config = merged.as_ref().map_or(server, |m| &m.app);
         let worker = merged.as_ref().map_or(worker, |m| m.kind == "worker");
         let volumes = deployment_volumes(effective_config, merged.as_ref());
+        // The previous image can scope additional keys to its own hook.
+        if let Some(hook) = effective_config.deploy.pre_swap_hook() {
+            recovery.env.retain(|entry| {
+                !entry.split_once('=').is_some_and(|(key, _)| {
+                    hook.env_from_secrets.values().any(|source| source == key)
+                })
+            });
+        }
         match runtime
             .create_and_start(ContainerStartOptions {
                 app_name: &app_name,
@@ -1657,10 +1724,9 @@ async fn rollback_recreate_container(
                     "Tier 2 rollback failed: fallback container unhealthy"
                 );
             }
-            Err(e) => {
+            Err(_) => {
                 tracing::warn!(
                     app = app_name,
-                    error = %e,
                     "Tier 2 rollback failed: could not create fallback container"
                 );
             }
@@ -1804,6 +1870,27 @@ pub(crate) fn resolve_env_vars_for_app(
     secrets_store: Option<&crate::secrets::SecretsStore>,
     app_name: &str,
 ) -> Result<Vec<String>, &'static str> {
+    let secrets = local_secrets(secrets_store, app_name)?;
+    app_environment(app_config, &secrets, app_name)
+}
+
+fn local_secrets(
+    secrets_store: Option<&crate::secrets::SecretsStore>,
+    app_name: &str,
+) -> Result<HashMap<String, String>, &'static str> {
+    let Some(store) = secrets_store else {
+        return Ok(HashMap::new());
+    };
+    store.get_all(app_name).map_err(|_| {
+        "[secrets_read_failed] cannot read app secrets; check storage, permissions and UTF-8 encoding"
+    })
+}
+
+fn app_environment(
+    app_config: &AppConfig,
+    secrets: &HashMap<String, String>,
+    app_name: &str,
+) -> Result<Vec<String>, &'static str> {
     let mut vars: Vec<String> = app_config
         .env
         .iter()
@@ -1832,37 +1919,30 @@ pub(crate) fn resolve_env_vars_for_app(
         .unwrap_or_default();
 
     // Inject secrets — they override env vars with matching keys
-    if let Some(store) = secrets_store {
-        let secrets = store.get_all(app_name).map_err(|_| {
-            "[secrets_read_failed] cannot read app secrets; check storage, permissions and UTF-8 encoding"
-        })?;
-        let env_keys: std::collections::HashSet<String> = app_config.env.keys().cloned().collect();
-        let mut injected_count = 0usize;
-        for (key, value) in &secrets {
-            if hook_only_secret_keys.contains(key.as_str()) {
-                continue;
-            }
-            if env_keys.contains(key) {
-                tracing::warn!(
-                    app = app_name,
-                    key = %key,
-                    "secret overrides env var"
-                );
-            }
-            // Remove any existing entry for this key from vars
-            vars.retain(|v| !v.starts_with(&format!("{key}=")));
-            vars.push(format!("{key}={value}"));
-            injected_count += 1;
+    let mut injected_count = 0usize;
+    for (key, value) in secrets {
+        if hook_only_secret_keys.contains(key.as_str()) {
+            continue;
         }
-        if injected_count > 0 {
-            tracing::info!(
+        if app_config.env.contains_key(key) {
+            tracing::warn!(
                 app = app_name,
-                secret_count = injected_count,
-                "injected secrets into env vars"
+                key = %key,
+                "secret overrides env var"
             );
         }
+        let prefix = format!("{key}=");
+        vars.retain(|v| !v.starts_with(&prefix));
+        vars.push(format!("{key}={value}"));
+        injected_count += 1;
     }
-
+    if injected_count > 0 {
+        tracing::info!(
+            app = app_name,
+            secret_count = injected_count,
+            "injected secrets into env vars"
+        );
+    }
     Ok(vars)
 }
 
@@ -2643,6 +2723,7 @@ mod tests {
 
     fn test_slip_config(storage_path: std::path::PathBuf) -> SlipConfig {
         SlipConfig {
+            providers: Default::default(),
             server: ServerConfig::default(),
             caddy: CaddyConfig::default(),
             auth: AuthConfig {
@@ -4251,14 +4332,18 @@ container = "web"
                 },
             )]));
             let deploys = DashMap::new();
+            let store = crate::secrets::SecretsStore::new(tmp.path().join("secrets")).unwrap();
+            store.set("testapp", "ADMIN", "scoped").unwrap();
+            let mut shared = make_shared(&config, &apps, &states, &deploys);
+            shared.secrets_store = Some(&store);
             let docker = MockDocker {
                 start_ok: false,
-                previous_config: previous_command.map(|cmd| format!("[app]\nname='testapp'\ncommand=['{cmd}']").into_bytes()),
+                previous_config: previous_command.map(|cmd| format!("[app]\nname='testapp'\ncommand=['{cmd}']\n[deploy.hooks.pre_swap]\ncommand=['migrate']\nenv_from_secrets={{ URL='ADMIN' }}").into_bytes()),
                 ..MockDocker::with_repo_config(b"[app]\nname='testapp'\ncommand=['new-server']\n[security]\nread_only=true\n[health]\npath='/new'".to_vec())
             };
             let mut ctx = test_deploy_ctx();
             execute_deploy_inner(
-                make_shared(&config, &apps, &states, &deploys),
+                shared,
                 &docker,
                 &MockCaddy::success(),
                 &MockHealth::failing(),
@@ -4270,6 +4355,9 @@ container = "web"
                 "{:?}",
                 ctx.error
             );
+            let env = docker.recorded_app_env.lock().unwrap();
+            assert_eq!(env[0], ["ADMIN=scoped"]);
+            assert_eq!(env[1].is_empty(), previous_command.is_some());
             assert_eq!(
                 *docker.starts.lock().unwrap(),
                 vec![
@@ -5521,6 +5609,152 @@ container = "web"
             .await;
             ctx
         }
+
+        async fn provider_rollout(
+            &mut self,
+            docker: &MockDocker,
+            read: impl AsyncFnOnce(
+                &crate::config::EnvironmentBinding,
+            ) -> Result<BTreeMap<String, String>, String>,
+        ) -> DeployContext {
+            self.config.providers.onepassword.apps.insert(
+                "testapp".into(),
+                crate::config::EnvironmentBinding {
+                    environment: "a".repeat(26),
+                    keys: vec![],
+                },
+            );
+            let mut shared = make_shared(&self.config, &self.apps, &self.app_states, &self.deploys);
+            shared.secrets_store = Some(&self.secrets);
+            let mut ctx = test_deploy_ctx();
+            rollout(
+                &shared,
+                docker,
+                &MockCaddy::success(),
+                &MockHealth::passing(),
+                &mut ctx,
+                &mut RolloutPlan::default(),
+                read,
+            )
+            .await;
+            ctx
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_snapshot_replaces_local_secrets_and_scopes_hook_credentials() {
+        let mut app = recreate_app_config();
+        app.env.insert("URL".into(), "configured".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("env");
+        std::fs::write(&path, "URL=file\nKEEP=file\n").unwrap();
+        app.env_file = Some(crate::config::EnvFileConfig { path });
+        app.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(hook_cfg(
+                &["migrate"],
+                Duration::from_secs(60),
+                &[("URL", "ADMIN")],
+            )),
+        });
+        let mut h = HookHarness::new(app, Some(running_old_state()));
+        h.secrets.set("testapp", "ADMIN", "local").unwrap();
+        h.secrets.set("testapp", "LOCAL", "unused").unwrap();
+        let docker = MockDocker::new();
+        let ctx = h
+            .provider_rollout(&docker, async |_| {
+                Ok(BTreeMap::from([
+                    ("URL".into(), "runtime=value".into()),
+                    ("ADMIN".into(), "migration".into()),
+                ]))
+            })
+            .await;
+        assert_eq!(ctx.status, DeployStatus::Switching);
+        assert_eq!(
+            docker.recorded_app_env.lock().unwrap()[0],
+            ["KEEP=file", "URL=runtime=value"]
+        );
+        assert_eq!(
+            docker.recorded_oneshot_specs.lock().unwrap()[0].env_vars,
+            ["KEEP=file", "URL=migration"]
+        );
+        assert_eq!(
+            h.secrets.get("testapp", "ADMIN").unwrap().as_deref(),
+            Some("local")
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_failures_leave_recreate_running_without_local_fallback() {
+        for (result, expected) in [
+            (
+                Err("check 1Password access".into()),
+                "[secrets_read_failed]",
+            ),
+            (
+                Ok(BTreeMap::from([("URL".into(), "private".into())])),
+                "[hook_secret_missing]",
+            ),
+            (
+                Ok(BTreeMap::from([("DATABASE_URL".into(), "private".into())])),
+                "[binding_failed]",
+            ),
+            (
+                Ok(BTreeMap::from([("ADMIN".into(), "private".into())])),
+                "[hook_failed]",
+            ),
+        ] {
+            let mut app = recreate_app_config();
+            app.deploy.hooks = Some(crate::config::DeployHooksConfig {
+                pre_swap: Some(hook_cfg(
+                    &["migrate"],
+                    Duration::from_secs(60),
+                    &[("URL", "ADMIN")],
+                )),
+            });
+            if expected == "[binding_failed]" {
+                app.needs.insert(
+                    "db".into(),
+                    crate::needs::Need::new(crate::needs::NeedType::Postgres),
+                );
+            }
+            let mut h = HookHarness::new(app, Some(running_old_state()));
+            h.secrets.set("testapp", "ADMIN", "local").unwrap();
+            let mut docker = MockDocker::new();
+            docker.oneshot_result = Err(RuntimeError::ContainerError("URL=private".into()));
+            let ctx = h.provider_rollout(&docker, async move |_| result).await;
+            assert_eq!(ctx.status, DeployStatus::Failed);
+            let error = ctx.error.unwrap();
+            assert!(error.starts_with(expected), "{error}");
+            assert!(!error.contains("private"));
+            if expected == "[binding_failed]" {
+                assert!(error.contains("DATABASE_URL"));
+            }
+            assert_eq!(docker.stop_only_count().load(Ordering::SeqCst), 0);
+            assert!(docker.recorded_app_env.lock().unwrap().is_empty());
+            assert_eq!(
+                docker.recorded_oneshot_specs.lock().unwrap().len(),
+                usize::from(expected == "[hook_failed]")
+            );
+            assert_eq!(
+                h.app_states.read().await["testapp"].status,
+                AppStatus::Running
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_rejects_pods_before_reading_secrets() {
+        let docker = MockDocker::with_pod_support(
+            b"[app]\nname='testapp'\nkind='pod'\nmanifest='pod.yaml'\n[routing]\nport=3000\ncontainer='web'".to_vec(),
+            vec![], 40001,
+        );
+        let mut h = HookHarness::new(test_app_config(), None);
+        let ctx = h
+            .provider_rollout(&docker, async |_| panic!("provider called for pod"))
+            .await;
+        assert_eq!(ctx.status, DeployStatus::Failed);
+        assert!(ctx.error.unwrap().contains("manifests"));
+        assert!(ctx.new_manifest_path.is_none());
     }
 
     #[test]
@@ -5559,7 +5793,8 @@ container = "web"
             "hook-only secret must never enter app env: {app_env:?}"
         );
 
-        let hook_env = resolve_hook_env_vars(&app_env, &hook, Some(&store), "testapp").unwrap();
+        let mut secrets = store.get_all("testapp").unwrap();
+        let hook_env = resolve_hook_env_vars(&app_env, &hook, &secrets, "testapp", false).unwrap();
         assert!(hook_env.contains(&"DATABASE_URL=postgres://migrator:mig_pw@pg/db".to_string()));
         assert!(!hook_env.contains(&"DATABASE_URL=postgres://app:app_pw@pg/db".to_string()));
         assert!(hook_env.contains(&"API_KEY=runtime-api-key".to_string()));
@@ -5569,8 +5804,8 @@ container = "web"
                 .any(|e| e.starts_with("MIGRATION_DATABASE_URL="))
         );
 
-        store.remove("testapp", "MIGRATION_DATABASE_URL").unwrap();
-        let err = resolve_hook_env_vars(&app_env, &hook, Some(&store), "testapp").unwrap_err();
+        secrets.remove("MIGRATION_DATABASE_URL");
+        let err = resolve_hook_env_vars(&app_env, &hook, &secrets, "testapp", false).unwrap_err();
         assert!(err.starts_with("[hook_secret_missing]"), "got: {err}");
         assert!(err.contains("slip secrets set testapp MIGRATION_DATABASE_URL=<value>"));
         assert!(!err.contains("app_pw"));
