@@ -204,8 +204,10 @@ environment = "abcdefghijklmnopqrstuvwxyz"
 keys = ["DATABASE_URL", "SESSION_SECRET"]
 ```
 
-Replace the example ID. Omit `keys` to pass the whole Environment to the
-app. An explicit list requires every named key. Use a separate Environment
+Replace the example ID. Without a project declaration, Slip passes the whole
+Environment if you omit `keys` and requires every listed key otherwise.
+With a declaration, `keys` limits which source names the project can request.
+Use a separate Environment
 per app: `op` reads the whole Environment even when Slip selects fewer keys.
 Treat anyone who can deploy an image or change a hook as having access to
 the selected values.
@@ -238,6 +240,84 @@ check the local values and redeploy. Remove the binding before deleting the app.
 
 Previews cannot use production bindings. Pods cannot use them either because
 Slip saves rendered pod manifests on disk.
+
+## Declare what a project needs
+
+Put names, not values, in the project's `slip.toml`. Include this file at
+`/slip/slip.toml` in the image. This example exposes `SESSION_SECRET` to
+the process as `SESSION_KEY` and allows `TRACE_TOKEN` to be absent.
+
+```toml
+[secrets]
+provider = "1password"
+required = ["DATABASE_URL", "SESSION_KEY"]
+optional = ["TRACE_TOKEN"]
+
+[secrets.mapping]
+SESSION_KEY = "SESSION_SECRET"
+
+[secrets.development]
+environment = "web-dev"
+
+[secrets.production]
+environment = "web-prod"
+
+[secrets.preview]
+environment = "web-preview"
+```
+
+For this project, replace the earlier daemon binding with the following.
+Replace both example IDs with real, distinct Environment IDs. An alias is a
+name the daemon accepts for that ID, not permission to look up arbitrary
+Environments. Omit the preview binding and `[secrets.preview]` if you don't
+deploy previews. Only grant preview access to data safe for preview code.
+
+```toml
+[providers.1password.apps.web]
+environment = "abcdefghijklmnopqrstuvwxyz"
+alias = "web-prod"
+keys = ["DATABASE_URL", "SESSION_SECRET", "TRACE_TOKEN"]
+
+[providers.1password.previews.web]
+environment = "zyxwvutsrqponmlkjihgfedcba"
+alias = "web-preview"
+keys = ["DATABASE_URL", "SESSION_SECRET", "TRACE_TOKEN"]
+```
+
+For development, sign in to `op` with your personal account. Confirm the
+declared name or ID explicitly. Replace `./start` with your startup command.
+
+```sh
+slip secrets check --development --environment web-dev
+slip run --environment web-dev -- ./start
+```
+
+For local secrets instead, set `provider = "local"`, omit the Environment
+tables and remove the daemon binding. `slip run -- ./start` reads the
+parent process environment. Deployments read Slip's local store. Projects
+without `[secrets]` keep their existing behaviour.
+
+### Check and rotate production secrets
+
+Set `SLIP_TOKEN` to an admin token and `SLIP_URL` to your trusted daemon URL.
+The first command checks the declaration in the working directory, or the
+deployed declaration if none is present. Doctor checks the deployed app.
+
+```sh
+slip --server "$SLIP_URL" secrets check web --json
+slip --server "$SLIP_URL" doctor --check-provider web
+slip --server "$SLIP_URL" redeploy web --wait
+```
+
+Checks report key names and Environment content versions, never values.
+`current` and `outdated` compare the serving snapshot with the provider.
+`unknown` means a version is unavailable. Local secrets are `untracked`.
+A version change does not restart the app and may affect an unrelated key.
+
+After rotation, `redeploy` verifies the running container or worker and
+uses its exact local image ID, even if the tag now points elsewhere.
+It reads fresh secrets and runs the normal rollout, including hooks.
+To change the declaration itself, build and deploy an updated image.
 
 ## Copy secrets into the local store instead
 
@@ -396,13 +476,25 @@ mount_path = "/opt/dagster/dagster_home"
 
 ## Project structure
 
-Cargo workspace with three crates:
+The workspace builds two executables: `slip` and `slipd`. The internal
+libraries share one release version and lockfile.
 
 | Crate | Description |
 |-------|-------------|
-| **`slipd`** | Deploy daemon — receives webhooks, manages containers, talks to Caddy |
-| **`slip`** | CLI — app management, secrets, status, manual deploys |
-| **`slip-core`** | Shared library — config, types, Docker/Podman/Caddy clients |
+| `slipd` | Assemble the daemon, verify saved workloads and start background tasks |
+| `slip-cli` | Parse commands and present results in the `slip` executable |
+| `slip-core` | Deployment identity, lifecycle state and shared errors |
+| `slip-config` | Parse, validate and merge server and project declarations |
+| `slip-protocol` | HTTP request and response types, apply diffs and webhook signing |
+| `slip-client` | HTTP client and typed app operations |
+| `slip-api` | Authenticate requests and serve management and webhook routes |
+| `slip-deploy` | Coordinate deployments, previews, health checks, recovery and reconciliation |
+| `slip-runtime` | Docker and Podman backends, image references and pod manifests |
+| `slip-proxy` | Caddy routes, TLS and Tailscale checks |
+| `slip-secrets` | Resolve local and 1Password secrets |
+| `slip-storage` | Persist serving state and SQLite deployment history |
+| `slip-services` | Manage PostgreSQL and application bindings |
+| `slip-doctor` | Shared diagnostic checks and reports |
 
 ## API
 
@@ -413,6 +505,8 @@ Cargo workspace with three crates:
 | `/v1/deploys/{id}` | GET | Deploy progress and status |
 | `/v1/apps/{name}` | GET/PATCH/DELETE | App config management |
 | `/v1/apps/{name}/rollback` | POST | Rollback to previous deploy |
+| `/v1/apps/{name}/redeploy` | POST | Redeploy the verified running image |
+| `/v1/apps/{name}/secrets/check` | POST | Check secret requirements and provider drift |
 | `/v1/apps/{app}/secrets` | PUT/GET | Set secrets or list their names |
 | `/v1/apps/{app}/secrets/{key}` | DELETE | Remove one secret |
 
@@ -441,10 +535,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Roadmap
 
-- [x] **Phase 1: Core Deploy Loop** — webhook, deploy, health check, Caddy swap
-- [x] **Phase 2: Pods, Previews & CLI** — Podman support, pod deploys, preview environments, CLI, volumes, workers, multi-image, multi-route
-- [ ] **Phase 3: Production Hardening** — deploy timeout, image pruning, multi-registry, systemd packaging
-- [ ] **Phase 4: CI Integration** — reusable GitHub Actions workflow, deploy status callbacks, `slip deploy --wait`
+See the [product roadmap](ROADMAP.md) for the deployment refactor, monitoring,
+alert delivery, backup and disaster recovery milestones.
 
 ## License
 

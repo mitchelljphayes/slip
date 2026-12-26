@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+### Secrets and development
+
+- Declare required and optional keys, mappings and stage-specific Environments
+  in `slip.toml`. The daemon controls access. Preview deployments require
+  a separate grant when using 1Password.
+- Run commands with development secrets using `slip run`. Check requirements
+  with `slip secrets check` and provider drift with `slip doctor --check-provider APP`.
+- Rotate secrets with `slip redeploy APP --wait` without pulling a mutable tag.
+  Serving state records declarations and provider versions, not secret values.
+
+### Deployment internals
+
+- Split the workspace into focused libraries behind the same two binaries.
+  The CLI builds without the daemon, container runtime or SQLite. The deployment
+  engine runs without the HTTP server. Both sides use shared protocol types.
+- Share image configuration and secret resolution across production and
+  previews. Separate candidate startup, hooks, routing, rollback and request
+  handling. Use the same saved routes for recovery and reconciliation.
+- Preserve the serving preview on preflight failure and keep deployment
+  history writes in transition order. Recreate rollback selects secrets
+  for the previous image rather than forwarding the failed candidate's keys.
+
 ## [0.3.1] - 2026-12-26
 
 - `slipd` can read a 1Password Environment at deploy time for a container or

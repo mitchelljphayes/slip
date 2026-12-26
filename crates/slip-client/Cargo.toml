@@ -1,0 +1,16 @@
+[package]
+name = "slip-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Slip management and lifecycle HTTP client"
+
+[dependencies]
+slip-protocol = { workspace = true }
+anyhow = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

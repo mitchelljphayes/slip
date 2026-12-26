@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.97.0"
 license = "MIT"
@@ -90,5 +90,16 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 # Linux syscall bindings (descriptor-confined service storage, SLIP-106 Part 2)
 rustix = { version = "1.1", features = ["fs", "process"] }
 
-# Shared crate
+# Internal workspace packages
 slip-core = { path = "crates/slip-core" }
+slip-config = { path = "crates/slip-config" }
+slip-protocol = { path = "crates/slip-protocol" }
+slip-runtime = { path = "crates/slip-runtime" }
+slip-proxy = { path = "crates/slip-proxy" }
+slip-secrets = { path = "crates/slip-secrets" }
+slip-storage = { path = "crates/slip-storage" }
+slip-deploy = { path = "crates/slip-deploy" }
+slip-services = { path = "crates/slip-services" }
+slip-doctor = { path = "crates/slip-doctor" }
+slip-api = { path = "crates/slip-api" }
+slip-client = { path = "crates/slip-client" }

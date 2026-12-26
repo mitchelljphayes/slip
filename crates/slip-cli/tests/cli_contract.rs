@@ -453,9 +453,9 @@ fn init_scaffolded_slip_toml_passes_validate() {
     .assert()
     .success();
 
-    // Parse the generated slip.toml with slip_core's parser
+    // Parse the generated slip.toml with slip_config's parser
     let content = std::fs::read_to_string(tmp.child("slip.toml").path()).unwrap();
-    let cfg = slip_core::parse_repo_config(content.as_bytes()).unwrap();
+    let cfg = slip_config::parse_repo_config(content.as_bytes()).unwrap();
 
     assert_eq!(cfg.app.name, "testapp");
     assert_eq!(cfg.app.kind, "container");

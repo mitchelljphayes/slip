@@ -76,12 +76,12 @@ cargo test --workspace
 ```
 
 CI additionally runs (on every PR): the Caddy contract tests against a real
-Caddy (`cargo test -p slip-core --test caddy_contract -- --ignored`) and the
+Caddy (`cargo test -p slip-deploy --test caddy_contract -- --ignored`) and the
 end-to-end smoke test (`scripts/smoke-test.sh`).
 
 Known flakes (retry before assuming your change broke them):
 
-- `test_live_app_update_persists` (slip-core) — order-dependent, passes in
+- `test_live_app_update_persists` (slip-api) — order-dependent, passes in
   isolation. Needs a fix (shared-tempdir race); until then, rerun.
 - `set_and_remove_routes_on_real_caddy` (Caddy contract, CI-only) — occasional
   `IncompleteMessage` when the GET races a Caddy reload. Rerun the job.

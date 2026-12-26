@@ -1,0 +1,38 @@
+[package]
+name = "slip-deploy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+backon.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+slip-config.workspace = true
+slip-core.workspace = true
+slip-doctor.workspace = true
+slip-proxy.workspace = true
+slip-runtime.workspace = true
+slip-secrets.workspace = true
+slip-services.workspace = true
+slip-storage.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+slip-protocol.workspace = true
+tempfile = "3"
+toml.workspace = true
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+slip-runtime = { workspace = true, features = ["test-support"] }
+slip-proxy = { workspace = true, features = ["test-support"] }

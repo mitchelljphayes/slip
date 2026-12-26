@@ -31,6 +31,23 @@ jobs:
         run: cargo --version && rustc --version
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace
+      - name: Check production dependency boundaries
+        run: |
+          check_graph() {
+            local graph
+            graph=$(cargo tree --locked -p "$1" --edges normal --prefix none)
+            if grep -E "^($2) " <<< "$graph"; then
+              echo "::error::$1 depends on a forbidden package"
+              exit 1
+            fi
+          }
+          server='axum|bollard|rusqlite|slip-(runtime|storage|services|secrets|deploy|api)'
+          check_graph slip-cli "$server"
+          check_graph slip-client "$server"
+          check_graph slip-protocol "$server|reqwest"
+          check_graph slip-config "$server|reqwest"
+          check_graph slip-deploy 'axum|slip-(api|cli|client)'
+          check_graph slip-core 'slip-(api|cli|client|config|deploy|doctor|protocol|proxy|runtime|secrets|services|storage)|axum|bollard|reqwest|rusqlite'
 
   clippy:
     name: Clippy
@@ -95,7 +112,7 @@ jobs:
           sudo systemctl stop caddy || true
           # Allow the unprivileged test process to bind privileged ports.
           sudo setcap 'cap_net_bind_service=+ep' "$(command -v caddy)"
-      - run: cargo test -p slip-core --test caddy_contract -- --ignored --test-threads=1
+      - run: cargo test -p slip-deploy --test caddy_contract -- --ignored --test-threads=1
 
   e2e:
     name: End-to-End Smoke Test
@@ -155,7 +172,7 @@ jobs:
         run: |
           set -o pipefail
           EXIT_CODE=0
-          RUST_BACKTRACE=1 cargo test -p slip-core --test oneshot_docker -- --ignored --test-threads=1 \
+          RUST_BACKTRACE=1 cargo test -p slip-api --test oneshot_docker -- --ignored --test-threads=1 \
             2>&1 | tee /tmp/oneshot-docker.log || EXIT_CODE=$?
           if [ "$EXIT_CODE" -ne 0 ]; then
             echo "ERROR: Docker one-shot tests exited $EXIT_CODE - see output above"
@@ -180,12 +197,12 @@ jobs:
       - name: Install the pinned toolchain
         run: cargo --version && rustc --version
       - uses: Swatinem/rust-cache@v2
-      - name: Build slip-core lib test binary (as non-root runner)
+      - name: Build slip-services lib test binary (as non-root runner)
         run: |
           # Compile the test binary as the non-root runner (uid 1000).
           # cargo is never run as root. Capture the exact binary path
           # from Cargo's JSON output for deterministic discovery.
-          cargo test -p slip-core --lib --no-run --message-format json \
+          cargo test -p slip-services --lib --no-run --message-format json \
             > /tmp/cargo-test-json.txt 2>&1 || {
               cat /tmp/cargo-test-json.txt
               exit 1
@@ -210,7 +227,7 @@ jobs:
           #
           # We run two separate filter groups:
           # 1. Linux-specific storage+secret tests (require root + openat2).
-          # 2. Portable tests (image_ref, secret portable).
+          # 2. Portable secret tests. Image references are tested by slip-runtime.
           #
           # The Linux-specific group must have a non-zero passed count
           # to prevent a false green from portables alone.
@@ -250,14 +267,13 @@ jobs:
             exit 1
           fi
 
-          # Group 2: Portable tests (image_ref + secret portable).
+          # Group 2: Portable secret tests.
           PORTABLE_EXIT=0
           sudo env -i \
             PATH="$PATH" \
             HOME="$HOME" \
             RUST_BACKTRACE=1 \
             "$TEST_BIN" --test-threads=1 \
-            'services::image_ref::tests::' \
             'services::secret::portable_tests::' \
             > /tmp/portable-tests.txt 2>&1 || PORTABLE_EXIT=$?
           cat /tmp/portable-tests.txt
@@ -384,7 +400,7 @@ jobs:
           # Assert the rootful engine actually resolved to runc so a
           # silent drop-in miss or distro default change fails the job
           # instead of producing a false green from crun's stacked-label
-          # stall. The Bollard client in slip-core connects to this same
+          # stall. The Bollard client in slip-runtime connects to this same
           # rootful socket, so the native engine config it sees matches.
           runtime_name=$(sudo podman info --format '{{.Host.OCIRuntime.Name}}')
           echo "Resolved OCI runtime: ${runtime_name}"
@@ -410,7 +426,7 @@ jobs:
             PATH="$PATH" \
             HOME="$HOME" \
             RUST_BACKTRACE=1 \
-            cargo test -p slip-core --test services_contract -- --ignored --test-threads=1 \
+            cargo test -p slip-api --test services_contract -- --ignored --test-threads=1 \
             2>&1 | tee /tmp/svc-contract.log || EXIT_CODE=$?
           # Preserve the original cargo exit code: if nonzero, exit
           # immediately with that status rather than falling through to
@@ -435,7 +451,7 @@ jobs:
             PATH="$PATH" \
             HOME="$HOME" \
             RUST_BACKTRACE=1 \
-            cargo test -p slip-core --test container_hardening podman_ -- --ignored --test-threads=1 \
+            cargo test -p slip-runtime --test container_hardening podman_ -- --ignored --test-threads=1 \
             2>&1 | tee /tmp/podman-hardening.log || EXIT_CODE=$?
           if [ "$EXIT_CODE" -ne 0 ]; then
             echo "ERROR: Podman hardening tests exited $EXIT_CODE - see output above"
@@ -466,7 +482,7 @@ jobs:
         run: |
           set -o pipefail
           EXIT_CODE=0
-          cargo test -p slip-core --test container_hardening docker_ -- --ignored --test-threads=1 \
+          cargo test -p slip-runtime --test container_hardening docker_ -- --ignored --test-threads=1 \
             2>&1 | tee /tmp/docker-hardening.log || EXIT_CODE=$?
           if [ "$EXIT_CODE" -ne 0 ]; then
             echo "ERROR: Docker hardening tests exited $EXIT_CODE - see output above"

@@ -2,7 +2,9 @@
 name = "slip-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish = false
 description = "slip CLI — manage apps, deploys, secrets, and status"
 
 [[bin]]
@@ -10,17 +12,19 @@ name = "slip"
 path = "src/main.rs"
 
 [dependencies]
-slip-core = { workspace = true }
+slip-client = { workspace = true }
+slip-config = { workspace = true }
+slip-doctor = { workspace = true }
+slip-protocol = { workspace = true }
+slip-proxy = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tracing = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 toml = { workspace = true }
-json-patch = { workspace = true }
 dialoguer = "0.11"
 nix = { version = "0.29", features = ["user"] }
 getrandom = { workspace = true }
