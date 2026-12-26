@@ -2,47 +2,12 @@
 name = "slip-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-description = "Shared library for slip — config, types, Docker/Caddy clients"
+publish = false
 
 [dependencies]
-axum = { workspace = true }
-tokio = { workspace = true }
-bollard = { workspace = true }
-reqwest = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-serde_yaml = { workspace = true }
-toml = { workspace = true }
-tracing = { workspace = true }
-hmac = { workspace = true }
-sha2 = { workspace = true }
-hex = { workspace = true }
-subtle = { workspace = true }
-ulid = { workspace = true }
-thiserror = { workspace = true }
-chrono = { workspace = true }
-dashmap = { workspace = true }
-futures-util = { workspace = true }
-regex = { workspace = true }
-tar = { workspace = true }
-rusqlite = { workspace = true }
-rusqlite_migration = { workspace = true }
-getrandom = { workspace = true }
-json-patch = { workspace = true }
-backon = { workspace = true }
-tokio-stream = "0.1"
-x509-parser = { workspace = true }
-rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
-tokio-rustls = { workspace = true }
-
-# Linux-only: descriptor-confined service storage (SLIP-106 Part 2)
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true }
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util", "macros"] }
-tower = { workspace = true }
-tempfile = "3"
-tracing-subscriber = { workspace = true }
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -5,14 +5,22 @@ use std::time::Duration;
 use chrono::Utc;
 use clap::Parser;
 use dashmap::DashMap;
-use slip_core::preview::preview_reaper;
-use slip_core::reconcile::reconcile_loop;
-use slip_core::runtime::RuntimeBackend;
-use slip_core::{
-    AppState, CaddyClient, Db, DockerClient, HealthChecker, PodmanBackend, build_router,
-    load_app_states, load_config, load_config_check, load_preview_states, parse_env_file,
-    reconcile_preview_routes,
-};
+use slip_api::AppState;
+use slip_api::build_router;
+use slip_config::load_config;
+use slip_config::load_config_check;
+use slip_config::parse_env_file;
+use slip_deploy::HealthChecker;
+use slip_deploy::load_app_states;
+use slip_deploy::load_preview_states;
+use slip_deploy::preview::preview_reaper;
+use slip_deploy::reconcile::reconcile_loop;
+use slip_deploy::reconcile_preview_routes;
+use slip_proxy::CaddyClient;
+use slip_runtime::DockerClient;
+use slip_runtime::PodmanBackend;
+use slip_runtime::runtime::RuntimeBackend;
+use slip_storage::Db;
 use tokio::sync::RwLock;
 
 /// slip deploy daemon: receives webhooks, manages zero-downtime container deploys.
@@ -117,7 +125,9 @@ async fn main() -> anyhow::Result<()> {
                         .apps
                         .get(name)
                         .ok_or_else(|| anyhow::anyhow!("no 1Password binding for {name}"))?;
-                    let count = binding.check_access().await.map_err(anyhow::Error::msg)?;
+                    let count = slip_secrets::check_access(binding)
+                        .await
+                        .map_err(anyhow::Error::msg)?;
                     println!("1Password access verified for {name}: {count} keys");
                 }
                 for w in &warnings {
@@ -218,14 +228,14 @@ async fn main() -> anyhow::Result<()> {
         anyhow::anyhow!("network error: {e}")
     })?;
 
-    if slip_core::reconcile::needs_https_server(
+    if slip_deploy::reconcile::needs_https_server(
         slip_config.deploy.as_ref(),
         slip_config.preview.as_ref(),
         &apps,
     ) {
         match caddy.bootstrap().await {
             Ok(()) => {}
-            Err(slip_core::CaddyError::ListenerConflict { server, listener }) => {
+            Err(slip_proxy::CaddyError::ListenerConflict { server, listener }) => {
                 // SLIP-88: Listener conflict is a configuration error, not a transient
                 // failure. Exit with code 78 (EX_CONFIG, sysexits.h) so systemd's
                 // Restart=on-failure does NOT restart (the unit sets
@@ -285,7 +295,7 @@ async fn main() -> anyhow::Result<()> {
     // ── SLIP-87: Bootstrap deploy-webhook ingress ─────────────────────────────
     if let Some(deploy_cfg) = &slip_config.deploy {
         let upstream = slip_config.server.listen.to_string();
-        let acme_email = slip_core::config::resolve_acme_email(&slip_config);
+        let acme_email = slip_config::config::resolve_acme_email(&slip_config);
         let ca_url = slip_config.caddy.acme_ca.as_deref();
         let dns_config = slip_config.caddy.tls.as_ref();
         match caddy
@@ -321,7 +331,7 @@ async fn main() -> anyhow::Result<()> {
     let state_dir = slip_config.storage.path.join("state");
     let mut verified_states = load_app_states(&state_dir)
         .map_err(|e| anyhow::anyhow!("failed to load state at {}: {e}", state_dir.display()))?;
-    slip_core::state::verify_startup(
+    slip_deploy::state::verify_startup(
         runtime.as_ref(),
         &mut verified_states,
         &apps,
@@ -335,9 +345,9 @@ async fn main() -> anyhow::Result<()> {
     // The old `reconcile_routes()` fail-fast bug (HE #6) is fixed by routing
     // through `reconcile_app_routes` instead.
     {
-        let backoff = slip_core::reconcile::default_backoff();
+        let backoff = slip_deploy::reconcile::default_backoff();
         let summary =
-            slip_core::reconcile::reconcile_app_routes(&caddy, &verified_states, &apps, &backoff)
+            slip_deploy::reconcile::reconcile_app_routes(&caddy, &verified_states, &apps, &backoff)
                 .await;
         if summary.routes_failed > 0 {
             tracing::warn!(
@@ -363,7 +373,7 @@ async fn main() -> anyhow::Result<()> {
     // ── Initialize service controller (SLIP-106 Part 3) ──────────────────────
     let installation_id = {
         let db_clone = db.clone();
-        slip_core::services::ServiceRepository::ensure_installation_id_via_db(&db_clone)
+        slip_services::services::ServiceRepository::ensure_installation_id_via_db(&db_clone)
             .map_err(|e| anyhow::anyhow!("failed to ensure installation_id: {e}"))?
     };
 
@@ -372,7 +382,7 @@ async fn main() -> anyhow::Result<()> {
 
     #[cfg(target_os = "linux")]
     let service_storage = {
-        match slip_core::services::ServiceStorage::new(&services_root) {
+        match slip_services::services::ServiceStorage::new(&services_root) {
             Ok(s) => Some(s),
             Err(e) => {
                 tracing::warn!(
@@ -385,18 +395,18 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let secrets_store = slip_core::SecretsStore::new(slip_config.storage.path.join("secrets"))
+    let secrets_store = slip_secrets::SecretsStore::new(slip_config.storage.path.join("secrets"))
         .map_err(|e| anyhow::anyhow!("secrets store error: {e}"))?;
     // Migrate before sharing the live map with the service usage reader.
-    slip_core::config::migrate_app_secrets(&mut apps, &secrets_store);
+    slip_secrets::migrate_app_secrets(&mut apps, &secrets_store);
     let apps = Arc::new(RwLock::new(apps));
-    let usage = std::sync::Arc::new(slip_core::services::AppConfigUsageReader::new(
+    let usage = std::sync::Arc::new(slip_services::services::AppConfigUsageReader::new(
         apps.clone(),
         secrets_store.clone(),
         db.clone(),
     ));
 
-    let service_controller = std::sync::Arc::new(slip_core::services::ServiceController::new(
+    let service_controller = std::sync::Arc::new(slip_services::services::ServiceController::new(
         db.clone(),
         runtime_clone,
         services_root.clone(),
@@ -421,7 +431,7 @@ async fn main() -> anyhow::Result<()> {
     let mut persisted_previews = load_preview_states(&state_dir);
     {
         let configs = apps.read().await;
-        slip_core::state::verify_previews(
+        slip_deploy::state::verify_previews(
             runtime.as_ref(),
             &mut persisted_previews,
             &configs,
@@ -435,7 +445,7 @@ async fn main() -> anyhow::Result<()> {
             "loaded persisted preview states"
         );
     }
-    let preview_states: Arc<DashMap<String, slip_core::PreviewState>> =
+    let preview_states: Arc<DashMap<String, slip_deploy::PreviewState>> =
         Arc::new(persisted_previews.into_iter().collect());
 
     // ── Reconcile preview Caddy routes ───────────────────────────────────────
@@ -448,32 +458,34 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Build application state ──────────────────────────────────────────────
     let state = Arc::new(AppState {
-        config: slip_config,
-        apps,
         config_dir: config_path.to_path_buf(),
-        deploy_locks: DashMap::new(),
-        runtime,
-        caddy,
-        health: HealthChecker::new(),
-        app_states: RwLock::new(verified_states),
-        deploys: DashMap::new(),
-        db,
         started_at: Utc::now(),
-        preview_states,
-        preview_locks: DashMap::new(),
         renew_locks: DashMap::new(),
-        secrets_store,
-        services: Some(service_controller.clone()),
+        engine: std::sync::Arc::new(slip_deploy::DeploymentEngine {
+            config: slip_config,
+            apps,
+            deploy_locks: DashMap::new(),
+            runtime,
+            caddy,
+            health: HealthChecker::new(),
+            app_states: RwLock::new(verified_states),
+            deploys: DashMap::new(),
+            db,
+            preview_states,
+            preview_locks: DashMap::new(),
+            secrets_store,
+            services: Some(service_controller.clone()),
+        }),
     });
 
     // ── Populate in-memory deploy cache from SQLite ──────────────────────────
-    match state.db.get_latest_deploys_per_app() {
+    match state.engine.db.get_latest_deploys_per_app() {
         Ok(latest) => {
             for (app, ctx) in latest {
-                state.deploys.insert(app, ctx);
+                state.engine.deploys.insert(app, ctx);
             }
             tracing::info!(
-                count = state.deploys.len(),
+                count = state.engine.deploys.len(),
                 "loaded deploy history from SQLite"
             );
         }
@@ -486,12 +498,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Spawn background tasks ────────────────────────────────────────────────
-    tokio::spawn(preview_reaper(state.clone()));
+    tokio::spawn(preview_reaper(state.engine.clone()));
 
     // Service startup ensure (SLIP-106 Part 3): bounded, non-blocking.
     // Runs a single ensure pass over all services after startup; the periodic
     // reconcile loop handles ongoing convergence.
-    if let Some(ctrl) = &state.services {
+    if let Some(ctrl) = &state.engine.services {
         let ctrl_clone = ctrl.clone();
         tokio::spawn(async move {
             ctrl_clone.startup_ensure().await;
@@ -505,9 +517,9 @@ async fn main() -> anyhow::Result<()> {
     // drift). Cancelled via oneshot alongside the HTTP server's graceful
     // shutdown.
     let (reconcile_shutdown_tx, reconcile_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let reconcile_interval = state.config.caddy.reconcile.interval;
+    let reconcile_interval = state.engine.config.caddy.reconcile.interval;
     let reconcile_handle = tokio::spawn(reconcile_loop(
-        state.clone(),
+        state.engine.clone(),
         reconcile_shutdown_rx,
         reconcile_interval,
     ));
@@ -653,7 +665,7 @@ mod tests {
         ] {
             let args = Args::try_parse_from(argv).unwrap();
             let mut states = load_app_states(&dir).unwrap();
-            slip_core::state::verify_startup(
+            slip_deploy::state::verify_startup(
                 &runtime,
                 &mut states,
                 &apps,

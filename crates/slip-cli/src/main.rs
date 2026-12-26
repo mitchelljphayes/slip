@@ -5,12 +5,18 @@ use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
+use slip_client::{api_request, create_client, create_streaming_client};
+use slip_protocol::{
+    DeployResponse, RollbackRequest, SecretsListResponse, SetDeployKeyRequest,
+    SetDeployKeyResponse, SetSecretsResponse, TeardownAllResponse,
+};
 use tokio::io::AsyncBufReadExt;
 
 #[allow(dead_code)]
 mod output;
 
 mod doctor_cmd;
+mod lifecycle;
 mod secrets_sync;
 mod server_init;
 
@@ -36,6 +42,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run a command with development secrets. Child output and exit status pass through.
+    Run {
+        /// Confirm the 1Password development Environment name or ID from slip.toml.
+        #[arg(long)]
+        environment: Option<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// Deploy the current release again with fresh secrets (admin token).
+    Redeploy {
+        app: String,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, requires = "wait")]
+        wait_timeout: Option<String>,
+    },
     /// Initialize slip on this machine (repo scaffold).
     Init {
         /// App name (defaults to directory name or git remote org/repo).
@@ -160,6 +182,9 @@ enum Commands {
     Registry(RegistryCommands),
     /// Diagnose slipd health and configuration.
     Doctor {
+        /// Also check production secrets through slipd for this app.
+        #[arg(long, alias = "secrets", value_name = "APP")]
+        check_provider: Option<String>,
         /// Apply safe remediations (UFW bridge DNS rule only, today).
         ///
         /// Requires root. In non-interactive / `--json` mode, also pass `--yes`.
@@ -255,6 +280,15 @@ enum ServicesCommands {
 
 #[derive(Subcommand)]
 enum SecretsCommands {
+    /// Check production secrets through slipd, or development keys locally.
+    Check {
+        app: Option<String>,
+        #[arg(long)]
+        development: bool,
+        /// Confirm the 1Password development Environment name or ID.
+        #[arg(long, requires = "development")]
+        environment: Option<String>,
+    },
     /// Copy selected 1Password keys. Requires explicit --server unless using --dry-run.
     Sync(secrets_sync::SyncArgs),
     /// List secret keys for an app.
@@ -438,21 +472,6 @@ struct UpdateAppRequest {
     env: Option<HashMap<String, String>>,
 }
 
-#[derive(Serialize)]
-struct RollbackRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    to: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DeployResponse {
-    deploy_id: String,
-    app: String,
-    tag: String,
-    #[allow(dead_code)]
-    status: String,
-}
-
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 struct DeployStatusResponse {
@@ -466,16 +485,6 @@ struct DeployStatusResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct SecretsListResponse {
-    secrets: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SetSecretsResponse {
-    set: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct PreviewListItem {
     preview_id: String,
     tag: Option<String>,
@@ -484,24 +493,6 @@ struct PreviewListItem {
     domain: String,
     #[allow(dead_code)]
     status: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct TeardownAllResponse {
-    torn_down: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct SetDeployKeyRequest {
-    rotate: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct SetDeployKeyResponse {
-    app: String,
-    key: Option<String>,
-    rotated: bool,
-    message: Option<String>,
 }
 
 /// One NDJSON line from the logs endpoint (text-mode parsing).
@@ -520,51 +511,6 @@ struct LogErrorLine {
     error: String,
     #[serde(default)]
     container: Option<String>,
-}
-
-// ─── HTTP client helpers ──────────────────────────────────────────────────────
-
-fn create_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .expect("failed to create HTTP client")
-}
-
-/// Create a reqwest client with no timeout — for streaming endpoints (logs --follow)
-/// that need to stay open indefinitely.
-fn create_streaming_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .expect("failed to create streaming HTTP client")
-}
-
-async fn api_request(
-    client: &reqwest::Client,
-    method: reqwest::Method,
-    url: &str,
-    token: &str,
-    body: Option<&serde_json::Value>,
-) -> Result<reqwest::Response, anyhow::Error> {
-    let mut req = client
-        .request(method, url)
-        .header("Authorization", format!("Bearer {token}"));
-
-    if let Some(b) = body {
-        req = req.json(b);
-    }
-
-    let resp = req.send().await.context("HTTP request failed")?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        anyhow::bail!("API error ({}): {}", status, text);
-    }
-
-    Ok(resp)
 }
 
 // ─── Apps subcommand implementations ──────────────────────────────────────────
@@ -840,7 +786,7 @@ async fn deploy(
     };
 
     // Compute HMAC signature.
-    let sig = slip_core::auth::compute_signature(&body_bytes, &secret);
+    let sig = slip_protocol::compute_signature(&body_bytes, &secret);
     let sig_header = format!("sha256={sig}");
 
     let url = format!("{server}/v1/deploy");
@@ -867,9 +813,22 @@ async fn deploy(
     }
 
     let deploy_resp: DeployResponse = resp.json().await.context("failed to parse response")?;
+    report_deploy(&client, server, deploy_resp, wait, wait_timeout, json).await
+}
 
+async fn report_deploy(
+    client: &reqwest::Client,
+    server: &str,
+    deploy_resp: DeployResponse,
+    wait: bool,
+    wait_timeout: Option<String>,
+    json: bool,
+) -> anyhow::Result<()> {
     if !wait {
-        // Fire-and-forget: backwards compatible behavior.
+        if json {
+            println!("{}", serde_json::to_string(&deploy_resp)?);
+            return Ok(());
+        }
         println!(
             "✓ Deploy accepted for '{}' → tag '{}' (deploy_id: {})",
             deploy_resp.app, deploy_resp.tag, deploy_resp.deploy_id
@@ -1110,7 +1069,7 @@ async fn secrets_set(
     let url = format!("{server}/v1/apps/{app}/secrets");
 
     let secrets: HashMap<String, String> = pairs.into_iter().collect();
-    let body = serde_json::json!({ "secrets": secrets });
+    let body = serde_json::to_value(slip_protocol::SetSecretsRequest { secrets })?;
 
     let resp = api_request(&client, reqwest::Method::PUT, &url, token, Some(&body)).await?;
 
@@ -1248,7 +1207,7 @@ async fn tls_renew(server: &str, token: &str, host: &str, restart_caddy: bool, j
         error_text
     };
 
-    let redacted_msg = slip_core::redact_external_error(&error_msg);
+    let redacted_msg = slip_proxy::caddy::redact_external_error(&error_msg);
 
     match status.as_u16() {
         401 => output::fail(output::AUTH, &redacted_msg, "set --token or SLIP_TOKEN"),
@@ -1551,7 +1510,7 @@ fn parse_gh_repo_slug(url: &str) -> Option<String> {
 /// Exits with USAGE (2) and a prescriptive message if invalid.
 fn validate_registry_url_cli(url: &str) {
     // Reuse the core normalizer; on error exit USAGE with the remedy.
-    if let Err(e) = slip_core::normalize_registry_url(url) {
+    if let Err(e) = slip_config::normalize_registry_url(url) {
         output::fail(
             output::USAGE,
             &format!("invalid registry url '{url}': {e}"),
@@ -1616,10 +1575,10 @@ async fn registry_login(
 
     let client = create_client();
     let endpoint = format!("{server}/v1/registries/{url}");
-    let body = serde_json::json!({
-        "username": username,
-        "password": password,
-    });
+    let body = slip_protocol::SetRegistryCredRequest {
+        username: username.map(str::to_owned),
+        password,
+    };
 
     let resp = match api_request(
         &client,
@@ -1665,7 +1624,7 @@ async fn registry_login(
         }
     };
 
-    let data: slip_core::api::SetRegistryCredResponse = resp
+    let data: slip_protocol::SetRegistryCredResponse = resp
         .json()
         .await
         .context("failed to parse registry login response")
@@ -1754,7 +1713,7 @@ async fn registry_list(server: &str, token: &str, json: bool) {
         }
     };
 
-    let entries: Vec<slip_core::api::RegistryListResponse> = resp
+    let entries: Vec<slip_protocol::RegistryListResponse> = resp
         .json()
         .await
         .context("failed to parse registry list response")
@@ -1793,13 +1752,13 @@ fn deprecation_warning() {
 /// Read `[remote]` from the repo's `slip.toml` (best-effort).
 ///
 /// Returns `None` if the file doesn't exist or can't be parsed.
-fn resolve_remote() -> Option<slip_core::RemoteConfig> {
+fn resolve_remote() -> Option<slip_config::RemoteConfig> {
     let content = std::fs::read_to_string("slip.toml").ok()?;
     let value: toml::Value = content.parse().ok()?;
     let remote = value.get("remote")?;
     let server = remote.get("server")?.as_str()?.to_string();
     let app = remote.get("app")?.as_str()?.to_string();
-    Some(slip_core::RemoteConfig { server, app })
+    Some(slip_config::RemoteConfig { server, app })
 }
 
 /// Resolve the server URL: explicit `--server` flag > `[remote].server` > default.
@@ -1853,11 +1812,7 @@ fn resolve_token(cli_token: Option<String>) -> String {
 
 // ─── Link command implementation ───────────────────────────────────────────────
 
-/// Response from `GET /v1/status` (minimal version used by `slip link`).
-///
-/// This is NOT the full `slip_core::StatusResponse` — `slip link` only needs
-/// the daemon version to confirm connectivity. The full status response is
-/// deserialized separately in the `slip status` command.
+/// Only the daemon version is required to verify connectivity.
 #[derive(Debug, Deserialize)]
 struct LinkStatusResponse {
     version: String,
@@ -1867,7 +1822,7 @@ struct LinkStatusResponse {
 
 /// Full daemon status response from `GET /v1/status`.
 ///
-/// Mirrors `slip_core::StatusResponse` but we deserialize locally to keep the
+/// Mirrors `slip_protocol::StatusResponse` but we deserialize locally to keep the
 /// CLI decoupled from internal crate types (only the wire schema matters).
 #[derive(Debug, Serialize, Deserialize)]
 struct DaemonStatusResponse {
@@ -2936,7 +2891,7 @@ async fn apply_command(
 
     // 2. Parse and validate
     let base_dir = std::path::Path::new(".").to_path_buf();
-    let (config, result) = slip_core::validate::parse_and_validate(&content, &base_dir, false);
+    let (config, result) = slip_config::validate::parse_and_validate(&content, &base_dir, false);
 
     // Print warnings
     for warning in &result.warnings {
@@ -2988,7 +2943,7 @@ async fn apply_command(
     if status == reqwest::StatusCode::NOT_FOUND {
         // 4. App doesn't exist — create it
         if dry_run {
-            let out = slip_core::diff::ApplyDiff {
+            let out = slip_protocol::diff::ApplyDiff {
                 schema: "slip.apply.diff/v1".to_string(),
                 app: app.to_string(),
                 changed: true,
@@ -3005,8 +2960,8 @@ async fn apply_command(
             std::process::exit(output::CHANGES_PRESENT);
         }
 
-        let create_payload =
-            slip_core::diff::build_create_payload(&repo_config).unwrap_or_else(|e| {
+        let create_payload = slip_protocol::diff::build_create_payload(&repo_config)
+            .unwrap_or_else(|e| {
                 let exit_code = if dry_run {
                     output::DRY_RUN_FAILURE
                 } else {
@@ -3045,10 +3000,10 @@ async fn apply_command(
                 .bytes()
                 .await
                 .context("failed to read response body")?;
-            let server_response: slip_core::api::AppResponse =
+            let server_response: slip_protocol::AppResponse =
                 serde_json::from_slice(&body_bytes).context("failed to parse server response")?;
 
-            let diff = slip_core::diff::compute_diff(&repo_config, &server_response)
+            let diff = slip_protocol::diff::compute_diff(&repo_config, &server_response)
                 .context("failed to compute diff")?;
             if !diff.changed {
                 if json {
@@ -3059,8 +3014,10 @@ async fn apply_command(
                 return Ok(());
             }
             // Fall through to apply the diff below
-            let payload =
-                slip_core::diff::build_update_payload_for_server(&repo_config, &server_response);
+            let payload = slip_protocol::diff::build_update_payload_for_server(
+                &repo_config,
+                &server_response,
+            );
             return apply_diff(&client, server, token, app, &diff, &payload, json).await;
         } else if !create_resp.status().is_success() {
             let status_code = create_resp.status();
@@ -3077,7 +3034,7 @@ async fn apply_command(
             }
             anyhow::bail!("API error ({}): {}", status_code, text);
         } else {
-            let out = slip_core::diff::ApplyDiff {
+            let out = slip_protocol::diff::ApplyDiff {
                 schema: "slip.apply.diff/v1".to_string(),
                 app: app.to_string(),
                 changed: false,
@@ -3100,11 +3057,11 @@ async fn apply_command(
         .bytes()
         .await
         .context("failed to read response body")?;
-    let server_response: slip_core::api::AppResponse =
+    let server_response: slip_protocol::AppResponse =
         serde_json::from_slice(&body_bytes).context("failed to parse server response")?;
 
     // 6. Compute diff
-    let diff = slip_core::diff::compute_diff(&repo_config, &server_response)
+    let diff = slip_protocol::diff::compute_diff(&repo_config, &server_response)
         .context("failed to compute diff")?;
 
     if !diff.changed {
@@ -3124,14 +3081,15 @@ async fn apply_command(
         } else {
             println!(
                 "{}",
-                slip_core::diff::render_human_diff(&display_diff, false)
+                slip_protocol::diff::render_human_diff(&display_diff, false)
             );
         }
         std::process::exit(output::CHANGES_PRESENT);
     }
 
     // 8. Apply: print diff summary, then PATCH
-    let payload = slip_core::diff::build_update_payload_for_server(&repo_config, &server_response);
+    let payload =
+        slip_protocol::diff::build_update_payload_for_server(&repo_config, &server_response);
     apply_diff(&client, server, token, app, &diff, &payload, json).await
 }
 
@@ -3141,14 +3099,14 @@ async fn apply_diff(
     server: &str,
     token: &str,
     app: &str,
-    diff: &slip_core::diff::ApplyDiff,
+    diff: &slip_protocol::diff::ApplyDiff,
     update_payload: &serde_json::Value,
     json: bool,
 ) -> Result<(), anyhow::Error> {
     if json {
         println!("{}", serde_json::to_string(&diff.redacted()).unwrap());
     } else {
-        println!("{}", slip_core::diff::render_human_diff(diff, true));
+        println!("{}", slip_protocol::diff::render_human_diff(diff, true));
     }
 
     let patch_url = format!("{server}/v1/apps/{app}");
@@ -3180,7 +3138,7 @@ async fn apply_diff(
         }
     }
 
-    let out = slip_core::diff::ApplyDiff {
+    let out = slip_protocol::diff::ApplyDiff {
         schema: "slip.apply.diff/v1".to_string(),
         app: app.to_string(),
         changed: false,
@@ -3423,6 +3381,25 @@ async fn main() -> anyhow::Result<()> {
     let server = resolve_server(&cli.server);
 
     match cli.command {
+        Commands::Run {
+            environment,
+            command,
+        } => lifecycle::run(environment, command).await,
+        Commands::Redeploy {
+            app,
+            wait,
+            wait_timeout,
+        } => {
+            lifecycle::redeploy(
+                cli.server.as_deref(),
+                cli.token,
+                &app,
+                wait,
+                wait_timeout,
+                cli.json,
+            )
+            .await?;
+        }
         // ── Init ───────────────────────────────────────────────────────────
         Commands::Init { name, image, force } => {
             init_command(name, image, force, cli.json);
@@ -3595,20 +3572,24 @@ async fn main() -> anyhow::Result<()> {
             }
         },
         Commands::Doctor {
+            check_provider,
             fix,
             dry_run,
             yes,
             timeout,
         } => {
-            doctor_cmd::run(doctor_cmd::DoctorArgs {
-                json: cli.json,
-                fix,
-                dry_run,
-                yes,
-                timeout,
-                server: resolve_server(&cli.server),
-                token: cli.token.clone(),
-            })
+            doctor_cmd::run(
+                doctor_cmd::DoctorArgs {
+                    json: cli.json,
+                    fix,
+                    dry_run,
+                    yes,
+                    timeout,
+                    server: cli.server.unwrap_or_else(|| "http://localhost:7890".into()),
+                    token: cli.token.clone(),
+                },
+                check_provider,
+            )
             .await;
         }
 
@@ -3671,7 +3652,7 @@ async fn main() -> anyhow::Result<()> {
                 .to_path_buf();
 
             let (config, result) =
-                slip_core::validate::parse_and_validate(&content, &base_dir, strict);
+                slip_config::validate::parse_and_validate(&content, &base_dir, strict);
 
             if json {
                 // Stable JSON envelope (SLIP-86). Schema: `slip.validate/v1`.
@@ -3726,6 +3707,21 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Commands::Secrets(command) => match command {
+            SecretsCommands::Check {
+                app,
+                development,
+                environment,
+            } => {
+                lifecycle::check(
+                    cli.server.as_deref(),
+                    cli.token,
+                    app,
+                    development,
+                    environment,
+                    cli.json,
+                )
+                .await
+            }
             SecretsCommands::Sync(args) => {
                 args.run(cli.server.as_deref(), cli.token, cli.json).await
             }

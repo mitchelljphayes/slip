@@ -1,10 +1,11 @@
-use std::{collections::BTreeMap, process::Stdio, time::Duration};
+use std::{collections::HashMap, process::Stdio, time::Duration};
 
-use reqwest::Url;
 use serde::Deserialize;
+use slip_client::{AppClient, ClientError, valid_app};
+use slip_protocol::SetSecretsRequest;
 use tokio::process::Command;
 
-use crate::{SetSecretsResponse, output, resolve_token};
+use crate::{lifecycle::app_client, output, resolve_token};
 
 #[derive(clap::Args)]
 pub struct SyncArgs {
@@ -26,9 +27,9 @@ impl SyncArgs {
     pub async fn run(mut self, server: Option<&str>, token: Option<String>, json: bool) {
         self.keys.sort();
         self.validate();
-        let url = server.map(|server| endpoint(server, &self.app));
+        let client = server.map(|server| app_client(server, &self.app));
         let destination = (!self.dry_run).then(|| {
-            let url = url.unwrap_or_else(|| {
+            let client = client.unwrap_or_else(|| {
                 output::fail(
                     output::USAGE,
                     "secret sync requires an explicit --server",
@@ -39,15 +40,15 @@ impl SyncArgs {
             if token.trim().is_empty() {
                 output::fail(output::AUTH, "empty admin token", "set SLIP_TOKEN");
             }
-            (url, token)
+            (client, token)
         });
 
-        let mut secrets = BTreeMap::new();
+        let mut secrets = HashMap::new();
         for key in &self.keys {
-            secrets.insert(key.as_str(), read_secret(&self.environment, key).await);
+            secrets.insert(key.clone(), read_secret(&self.environment, key).await);
         }
-        if let Some((url, token)) = destination {
-            upload(url, &token, secrets, &self.keys).await;
+        if let Some((client, token)) = destination {
+            upload(&client, &token, secrets, &self.keys).await;
         }
         if json {
             println!(
@@ -64,15 +65,7 @@ impl SyncArgs {
     }
 
     fn validate(&self) {
-        if self.app.is_empty()
-            || self.app.len() > 63
-            || self.app.starts_with('-')
-            || self.app.ends_with('-')
-            || !self
-                .app
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        {
+        if !valid_app(&self.app) {
             output::fail(
                 output::USAGE,
                 "invalid app name",
@@ -93,7 +86,7 @@ impl SyncArgs {
         }
         if self.keys.windows(2).any(|pair| pair[0] == pair[1])
             || self.keys.iter().any(|key| {
-                key.starts_with("__") || slip_core::secrets::validate_secret_key(key).is_err()
+                key.starts_with("__") || slip_config::secret_spec::validate_secret_key(key).is_err()
             })
         {
             output::fail(
@@ -103,36 +96,6 @@ impl SyncArgs {
             );
         }
     }
-}
-
-fn endpoint(server: &str, app: &str) -> Url {
-    let invalid = || -> ! {
-        output::fail(
-            output::USAGE,
-            "unsafe server URL",
-            "use HTTPS or loopback HTTP without credentials, query or fragment",
-        )
-    };
-    let mut url = Url::parse(server).unwrap_or_else(|_| invalid());
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        invalid();
-    }
-    match (url.scheme(), url.host_str()) {
-        ("https", Some(_)) | ("http", Some("127.0.0.1" | "[::1]")) => {}
-        ("http", Some("localhost")) => url
-            .set_host(Some("127.0.0.1"))
-            .unwrap_or_else(|_| invalid()),
-        _ => invalid(),
-    }
-    url.set_path(&format!(
-        "{}/v1/apps/{app}/secrets",
-        url.path().trim_end_matches('/')
-    ));
-    url
 }
 
 #[derive(Deserialize)]
@@ -197,52 +160,12 @@ async fn read_secret(environment: &str, key: &str) -> String {
     secret.value
 }
 
-async fn upload(url: Url, token: &str, secrets: BTreeMap<&str, String>, keys: &[String]) {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| {
-            output::fail(
-                output::GENERIC,
-                "cannot initialize HTTP client",
-                "check local TLS configuration",
-            )
-        });
-    let response = client
-        .put(url)
-        .bearer_auth(token)
-        .json(&BTreeMap::from([("secrets", secrets)]))
-        .send()
-        .await
-        .unwrap_or_else(|err| {
-            let code = if err.is_timeout() {
-                output::TIMEOUT
-            } else {
-                output::GENERIC
-            };
-            output::fail(
-                code,
-                "secret upload failed",
-                "check --server, TLS and connectivity before retrying",
-            );
-        });
-    // Never echo a server response, even on rejection or malformed JSON.
-    match response.status().as_u16() {
-        200 => {}
-        401 | 403 => output::fail(output::AUTH, "authorization failed", "check SLIP_TOKEN"),
-        404 => output::fail(
-            output::NOT_FOUND,
-            "app not found",
-            "run `slip apply` to register it",
-        ),
-        _ => output::fail(
-            output::GENERIC,
-            "secret upload rejected",
-            "check --server and app binding conflicts",
-        ),
-    }
+async fn upload(
+    client: &AppClient,
+    token: &str,
+    secrets: HashMap<String, String>,
+    keys: &[String],
+) {
     let unconfirmed = || -> ! {
         output::fail(
             output::GENERIC,
@@ -250,7 +173,34 @@ async fn upload(url: Url, token: &str, secrets: BTreeMap<&str, String>, keys: &[
             "check `slip secrets list` before retrying",
         )
     };
-    let mut result: SetSecretsResponse = response.json().await.unwrap_or_else(|_| unconfirmed());
+    let mut result = client
+        .set_secrets(token, &SetSecretsRequest { secrets })
+        .await
+        .unwrap_or_else(|err| match err {
+            ClientError::Rejected(401 | 403) => {
+                output::fail(output::AUTH, "authorization failed", "check SLIP_TOKEN")
+            }
+            ClientError::Rejected(404) => output::fail(
+                output::NOT_FOUND,
+                "app not found",
+                "run `slip apply` to register it",
+            ),
+            ClientError::Rejected(_) => output::fail(
+                output::GENERIC,
+                "secret upload rejected",
+                "check --server and app binding conflicts",
+            ),
+            ClientError::InvalidResponse => unconfirmed(),
+            _ => output::fail(
+                if matches!(err, ClientError::Timeout) {
+                    output::TIMEOUT
+                } else {
+                    output::GENERIC
+                },
+                "secret upload failed",
+                "check --server, TLS and connectivity before retrying",
+            ),
+        });
     result.set.sort();
     if result.set != keys {
         unconfirmed();

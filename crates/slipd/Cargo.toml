@@ -2,7 +2,9 @@
 name = "slipd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+publish = false
 description = "slip deploy daemon — receives webhooks, manages zero-downtime container deploys"
 
 [[bin]]
@@ -10,7 +12,15 @@ name = "slipd"
 path = "src/main.rs"
 
 [dependencies]
-slip-core = { workspace = true }
+slip-api.workspace = true
+slip-config.workspace = true
+slip-deploy.workspace = true
+slip-proxy.workspace = true
+slip-runtime.workspace = true
+slip-secrets.workspace = true
+slip-services.workspace = true
+slip-storage.workspace = true
+
 axum = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -19,3 +29,6 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 dashmap = { workspace = true }
+
+[dev-dependencies]
+slip-core.workspace = true

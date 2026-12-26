@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 
-use slip_core::doctor::{CheckStatus, VerificationCheck};
+use slip_doctor::doctor::{CheckStatus, VerificationCheck};
 
 use crate::output;
 
@@ -64,11 +64,6 @@ pub enum ForceTarget {
     /// Force all components.
     All,
 }
-
-// `CheckStatus` and `VerificationCheck` are imported from `slip_core::doctor`
-// (see the `use` block at the top of this file). They used to be defined here;
-// promoting them to `slip-core` keeps `slip server init --verify` and
-// `slip doctor` on one shared schema (SLIP-102).
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 

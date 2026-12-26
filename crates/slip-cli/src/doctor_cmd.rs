@@ -3,7 +3,7 @@
 //! Hybrid CLI-side architecture (see SLIP-102 plan): host-privileged checks
 //! run directly in the `slip` binary; slipd-dependent checks call the existing
 //! `GET /v1/status` + per-app status endpoints with the admin token. The
-//! shared `slip_core::doctor` types are the single check-result schema.
+//! shared `slip_doctor::doctor` types are the single check-result schema.
 //!
 //! Read-only by default. `--fix` is scoped to the UFW bridge DNS rule only,
 //! with confirmation, idempotence, snapshot+rollback, dry-run, non-TTY/JSON
@@ -17,7 +17,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use slip_core::doctor::{
+use slip_doctor::doctor::{
     self, CheckStatus, CommandOutput, CommandRunner, DoctorAction, DoctorReport, VerificationCheck,
     aggregate_exit, classify_dns_expectation, classify_ufw, dns_plugin_remedy,
     fetch_cloudflare_ranges, module_present_exact, parse_caddy_modules, render_human,
@@ -73,7 +73,7 @@ pub const CHECK_ORDER: &[&str] = &[
 /// - `1` (GENERIC) when any `fail`.
 /// - `2` (USAGE) when `--fix` is used incorrectly (non-TTY without `--yes`).
 /// - `6` (TIMEOUT) when the global deadline is hit.
-pub async fn run(args: DoctorArgs) {
+pub async fn run(args: DoctorArgs, check_provider: Option<String>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(args.timeout.max(1));
 
     // ── 1. Load config (raw, warn-on-unresolved) ───────────────────────────
@@ -117,6 +117,29 @@ pub async fn run(args: DoctorArgs) {
             ));
             emit(&checks, None, args.json, true);
             return;
+        }
+    }
+
+    if let Some(app) = check_provider {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match tokio::time::timeout(
+            remaining,
+            crate::lifecycle::diagnose(&args.server, args.token.as_deref(), &app),
+        )
+        .await
+        {
+            Ok(check) => checks.push(check),
+            Err(_) => {
+                checks.push(VerificationCheck::new(
+                    "secrets.provider",
+                    "Production secrets",
+                    CheckStatus::Fail,
+                    "Provider check timed out",
+                    Some("Increase --timeout and retry".into()),
+                ));
+                emit(&checks, None, args.json, true);
+                return;
+            }
         }
     }
 
@@ -211,8 +234,8 @@ fn emit(
 /// that need config emit `warn`/`skipped` when it's absent.
 #[derive(Default)]
 pub struct DoctorConfig {
-    pub slip_toml: Option<slip_core::SlipConfig>,
-    pub apps: std::collections::HashMap<String, slip_core::AppConfig>,
+    pub slip_toml: Option<slip_config::SlipConfig>,
+    pub apps: std::collections::HashMap<String, slip_config::AppConfig>,
     /// Unresolved env var names encountered while loading (for check 7).
     pub unresolved_env: Vec<String>,
     /// Raw slip.toml text (for env-hygiene reporting / future use).
@@ -236,7 +259,7 @@ fn load_config_for_doctor(config_dir: &Path) -> DoctorConfig {
         }
     };
 
-    let mut slip_cfg: slip_core::SlipConfig = match toml::from_str(&raw) {
+    let mut slip_cfg: slip_config::SlipConfig = match toml::from_str(&raw) {
         Ok(c) => c,
         Err(_) => {
             return DoctorConfig {
@@ -250,14 +273,14 @@ fn load_config_for_doctor(config_dir: &Path) -> DoctorConfig {
     let mut unresolved: Vec<String> = Vec::new();
 
     // auth.secret
-    let (resolved, mut miss) = slip_core::resolve_env_vars_warn(&slip_cfg.auth.secret);
+    let (resolved, mut miss) = slip_config::resolve_env_vars_warn(&slip_cfg.auth.secret);
     slip_cfg.auth.secret = resolved;
     unresolved.append(&mut miss);
 
     // registries.<name>.token
     for entry in slip_cfg.registries.registries.values_mut() {
         if let Some(token) = entry.token.take() {
-            let (resolved, mut miss) = slip_core::resolve_env_vars_warn(&token);
+            let (resolved, mut miss) = slip_config::resolve_env_vars_warn(&token);
             entry.token = Some(resolved);
             unresolved.append(&mut miss);
         }
@@ -275,17 +298,17 @@ fn load_config_for_doctor(config_dir: &Path) -> DoctorConfig {
                 continue;
             }
             if let Ok(app_raw) = std::fs::read_to_string(&p)
-                && let Ok(mut app_cfg) = toml::from_str::<slip_core::AppConfig>(&app_raw)
+                && let Ok(mut app_cfg) = toml::from_str::<slip_config::AppConfig>(&app_raw)
             {
                 // Resolve app env values.
                 for v in app_cfg.env.values_mut() {
-                    let (resolved, mut miss) = slip_core::resolve_env_vars_warn(v);
+                    let (resolved, mut miss) = slip_config::resolve_env_vars_warn(v);
                     *v = resolved;
                     unresolved.append(&mut miss);
                 }
                 // Resolve app.secret if present.
                 if let Some(secret) = app_cfg.app.secret.take() {
-                    let (resolved, mut miss) = slip_core::resolve_env_vars_warn(&secret);
+                    let (resolved, mut miss) = slip_config::resolve_env_vars_warn(&secret);
                     app_cfg.app.secret = Some(resolved);
                     unresolved.append(&mut miss);
                 }
@@ -648,7 +671,7 @@ fn required_dns_provider(cfg: &DoctorConfig) -> Option<String> {
             return Some(tls.dns_provider.clone());
         }
         if let Some(deploy) = &slip.deploy
-            && deploy.tls == slip_core::config::TlsStrategy::CloudflareDns01
+            && deploy.tls == slip_config::config::TlsStrategy::CloudflareDns01
         {
             return Some("cloudflare".to_string());
         }
@@ -809,11 +832,7 @@ pub async fn run_slipd_checks(
         .map(|c| c.caddy.admin_api.clone())
         .unwrap_or_else(|| "http://localhost:2019".to_string());
     let needs_https = cfg.slip_toml.as_ref().is_none_or(|slip| {
-        slip_core::reconcile::needs_https_server(
-            slip.deploy.as_ref(),
-            slip.preview.as_ref(),
-            &cfg.apps,
-        )
+        slip_proxy::needs_https_server(slip.deploy.as_ref(), slip.preview.as_ref(), &cfg.apps)
     });
     checks.extend(check_caddy_admin(&caddy_admin, needs_https, timeout_secs).await);
 
@@ -1192,7 +1211,7 @@ async fn check_registry(cfg: &DoctorConfig, timeout_secs: u64) -> Vec<Verificati
 
 /// Extract `(registry_host, repo:tag)` pairs from app configs.
 fn collect_registry_hosts(
-    apps: &std::collections::HashMap<String, slip_core::AppConfig>,
+    apps: &std::collections::HashMap<String, slip_config::AppConfig>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1346,7 +1365,7 @@ async fn check_tls(
         return out;
     };
 
-    let caddy = slip_core::CaddyClient::new(caddy_admin.to_string());
+    let caddy = slip_proxy::caddy::CaddyClient::new(caddy_admin.to_string());
 
     // Collect hosts to check: deploy.domain + app routing hostnames.
     let mut hosts: Vec<String> = Vec::new();
@@ -1369,7 +1388,7 @@ async fn check_tls(
         .deploy
         .as_ref()
         .map(|d| d.tls.as_str())
-        .unwrap_or_else(|| slip_core::ServerDeployConfig::default().tls.as_str());
+        .unwrap_or_else(|| slip_config::ServerDeployConfig::default().tls.as_str());
 
     // Single loop: query each host once and reuse the result.
     let mut issuer_any_mismatch = false;
@@ -1466,18 +1485,18 @@ async fn check_tls(
     let has_tailscale_strategy = slip
         .deploy
         .as_ref()
-        .map(|d| d.tls == slip_core::config::TlsStrategy::Tailscale)
+        .map(|d| d.tls == slip_config::config::TlsStrategy::Tailscale)
         .unwrap_or(false)
         || cfg.apps.values().any(|a| {
-            a.routing.tls == Some(slip_core::config::TlsStrategy::Tailscale)
+            a.routing.tls == Some(slip_config::config::TlsStrategy::Tailscale)
                 || a.routing
                     .routes
                     .iter()
-                    .any(|r| r.tls == Some(slip_core::config::TlsStrategy::Tailscale))
+                    .any(|r| r.tls == Some(slip_config::config::TlsStrategy::Tailscale))
         });
     let ts_net_hosts: Vec<String> = hosts
         .iter()
-        .filter(|h| slip_core::config::is_ts_net_host(h))
+        .filter(|h| slip_config::config::is_ts_net_host(h))
         .cloned()
         .collect();
 
@@ -1487,7 +1506,8 @@ async fn check_tls(
             .run("systemctl", &["is-active", "tailscaled"])
             .map(|o| o.status == 0 && o.stdout.trim() == "active")
             .unwrap_or(false);
-        let socket_present = std::path::Path::new(slip_core::tailscale::TAILSCALED_SOCKET).exists();
+        let socket_present =
+            std::path::Path::new(slip_proxy::tailscale::TAILSCALED_SOCKET).exists();
 
         if daemon_active && socket_present {
             out.push(VerificationCheck::new(
@@ -1522,7 +1542,7 @@ async fn check_tls(
         let cert_domains = status_out
             .ok()
             .filter(|o| o.status == 0)
-            .map(|o| slip_core::tailscale::parse_cert_domains(&o.stdout))
+            .map(|o| slip_proxy::tailscale::parse_cert_domains(&o.stdout))
             .unwrap_or_default();
 
         if !cert_domains.is_empty() {
@@ -1551,7 +1571,7 @@ async fn check_tls(
 
         // tailscale.caddy_user — TS_PERMIT_CERT_UID for non-root Caddy
         // Delegate to the shared core implementation (RE-5 fix — no duplication).
-        let permitted = slip_core::tailscale::check_caddy_user_permission();
+        let permitted = slip_proxy::tailscale::check_caddy_user_permission();
 
         if permitted {
             out.push(VerificationCheck::new(
@@ -1586,7 +1606,7 @@ async fn check_tls(
 
         // tailscale.hostname_match — per .ts.net host
         for ts_host in &ts_net_hosts {
-            let matches = slip_core::tailscale::host_matches_cert_domains(ts_host, &cert_domains);
+            let matches = slip_proxy::tailscale::host_matches_cert_domains(ts_host, &cert_domains);
             if matches {
                 out.push(VerificationCheck::new(
                     "tailscale.hostname_match",
@@ -1630,7 +1650,7 @@ fn is_private_hostname(host: &str) -> bool {
     // `.ts.net` is NOT classified as private here — it uses real LE certs via
     // the Tailscale manager, so an internal issuer on a .ts.net host IS a
     // mismatch worth warning about.
-    for tld in slip_core::config::NON_PUBLIC_TLDS {
+    for tld in slip_config::config::NON_PUBLIC_TLDS {
         if host.ends_with(tld) {
             return true;
         }
@@ -1747,7 +1767,7 @@ async fn check_dns(
         .as_ref()
         .and_then(|s| s.deploy.as_ref())
         .map(|d| d.tls.as_str())
-        .unwrap_or_else(|| slip_core::ServerDeployConfig::default().tls.as_str());
+        .unwrap_or_else(|| slip_config::ServerDeployConfig::default().tls.as_str());
 
     let mut any_fail = false;
     let mut any_warn = false;
@@ -1991,7 +2011,7 @@ async fn check_slipd_reachable(server: &str, token: &str, timeout_secs: u64) -> 
 
 pub mod fix {
     use super::*;
-    use slip_core::doctor::{DoctorAction, Summary, VerificationCheck};
+    use slip_doctor::doctor::{DoctorAction, Summary, VerificationCheck};
 
     /// Outcome of the `--fix` flow. Carries the actions (possibly empty) so
     /// `run()` can emit exactly one report via `emit()` — the single print
@@ -2218,13 +2238,11 @@ pub mod fix {
 
 // ─── SlipConfig helper (network name) ────────────────────────────────────────
 
-/// Extension trait to get the network name from `SlipConfig` (lives here to
-/// avoid touching slip-core's config.rs for a one-liner).
 trait NetworkNameExt {
     fn network_name(&self) -> String;
 }
 
-impl NetworkNameExt for slip_core::SlipConfig {
+impl NetworkNameExt for slip_config::SlipConfig {
     fn network_name(&self) -> String {
         // SlipConfig doesn't have a top-level network field; the default is
         // "slip" (config.rs default_network_name). Apps can override per-app.
@@ -2238,7 +2256,7 @@ impl NetworkNameExt for slip_core::SlipConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slip_core::doctor::{CommandOutput, CommandRunner};
+    use slip_doctor::doctor::{CommandOutput, CommandRunner};
 
     /// A fake `CommandRunner` that returns canned outputs keyed by command.
     struct FakeRunner {
@@ -2296,16 +2314,16 @@ mod tests {
         let mut apps = std::collections::HashMap::new();
         apps.insert(
             String::from("a"),
-            slip_core::AppConfig {
-                app: slip_core::AppInfo {
+            slip_config::AppConfig {
+                app: slip_config::AppInfo {
                     name: String::from("a"),
                     image: String::from("ghcr.io/org/repo:tag"),
                     secret: None,
                     command: None,
                 },
-                routing: slip_core::RoutingConfig::default(),
-                health: slip_core::HealthConfig::default(),
-                deploy: slip_core::DeployConfig::default(),
+                routing: slip_config::RoutingConfig::default(),
+                health: slip_config::HealthConfig::default(),
+                deploy: slip_config::DeployConfig::default(),
                 env: Default::default(),
                 env_file: None,
                 resources: Default::default(),
@@ -2318,16 +2336,16 @@ mod tests {
         );
         apps.insert(
             String::from("b"),
-            slip_core::AppConfig {
-                app: slip_core::AppInfo {
+            slip_config::AppConfig {
+                app: slip_config::AppInfo {
                     name: String::from("b"),
                     image: String::from("nginx:latest"), // Docker Hub — skipped
                     secret: None,
                     command: None,
                 },
-                routing: slip_core::RoutingConfig::default(),
-                health: slip_core::HealthConfig::default(),
-                deploy: slip_core::DeployConfig::default(),
+                routing: slip_config::RoutingConfig::default(),
+                health: slip_config::HealthConfig::default(),
+                deploy: slip_config::DeployConfig::default(),
                 env: Default::default(),
                 env_file: None,
                 resources: Default::default(),
@@ -2346,12 +2364,12 @@ mod tests {
     #[test]
     fn required_dns_provider_from_caddy_tls() {
         let cfg = DoctorConfig {
-            slip_toml: Some(slip_core::SlipConfig {
+            slip_toml: Some(slip_config::SlipConfig {
                 providers: Default::default(),
-                server: slip_core::ServerConfig::default(),
-                caddy: slip_core::CaddyConfig {
+                server: slip_config::ServerConfig::default(),
+                caddy: slip_config::CaddyConfig {
                     admin_api: String::from("http://localhost:2019"),
-                    tls: Some(slip_core::CaddyTlsConfig {
+                    tls: Some(slip_config::CaddyTlsConfig {
                         email: String::from("x@x"),
                         dns_provider: String::from("cloudflare"),
                         dns_provider_config: None,
@@ -2360,14 +2378,14 @@ mod tests {
                     }),
                     acme_email: None,
                     acme_ca: None,
-                    reconcile: slip_core::ReconcileConfig::default(),
+                    reconcile: slip_config::ReconcileConfig::default(),
                 },
-                auth: slip_core::AuthConfig {
+                auth: slip_config::AuthConfig {
                     secret: String::from("x"),
                 },
-                registries: slip_core::RegistriesConfig::default(),
-                storage: slip_core::StorageConfig::default(),
-                runtime: slip_core::RuntimeConfig::default(),
+                registries: slip_config::RegistriesConfig::default(),
+                storage: slip_config::StorageConfig::default(),
+                runtime: slip_config::RuntimeConfig::default(),
                 preview: None,
                 deploy: None,
             }),
@@ -2379,28 +2397,28 @@ mod tests {
     #[test]
     fn required_dns_provider_from_deploy_tls_dns01() {
         let cfg = DoctorConfig {
-            slip_toml: Some(slip_core::SlipConfig {
+            slip_toml: Some(slip_config::SlipConfig {
                 providers: Default::default(),
-                server: slip_core::ServerConfig::default(),
-                caddy: slip_core::CaddyConfig {
+                server: slip_config::ServerConfig::default(),
+                caddy: slip_config::CaddyConfig {
                     admin_api: String::from("http://localhost:2019"),
                     tls: None,
                     acme_email: None,
                     acme_ca: None,
-                    reconcile: slip_core::ReconcileConfig::default(),
+                    reconcile: slip_config::ReconcileConfig::default(),
                 },
-                auth: slip_core::AuthConfig {
+                auth: slip_config::AuthConfig {
                     secret: String::from("x"),
                 },
-                registries: slip_core::RegistriesConfig::default(),
-                storage: slip_core::StorageConfig::default(),
-                runtime: slip_core::RuntimeConfig::default(),
+                registries: slip_config::RegistriesConfig::default(),
+                storage: slip_config::StorageConfig::default(),
+                runtime: slip_config::RuntimeConfig::default(),
                 preview: None,
-                deploy: Some(slip_core::ServerDeployConfig {
+                deploy: Some(slip_config::ServerDeployConfig {
                     timeout: std::time::Duration::from_secs(60),
                     preview_timeout: std::time::Duration::from_secs(60),
                     domain: Some(String::from("deploy.example")),
-                    tls: slip_core::config::TlsStrategy::CloudflareDns01,
+                    tls: slip_config::config::TlsStrategy::CloudflareDns01,
                 }),
             }),
             ..Default::default()
@@ -2472,12 +2490,12 @@ mod tests {
     fn check_caddy_dns_plugin_fails_when_provider_required_and_absent() {
         let runner = FakeRunner::new().with("caddy", ok_out("http.handlers.reverse_proxy\n"));
         let cfg = DoctorConfig {
-            slip_toml: Some(slip_core::SlipConfig {
+            slip_toml: Some(slip_config::SlipConfig {
                 providers: Default::default(),
-                server: slip_core::ServerConfig::default(),
-                caddy: slip_core::CaddyConfig {
+                server: slip_config::ServerConfig::default(),
+                caddy: slip_config::CaddyConfig {
                     admin_api: String::from("http://localhost:2019"),
-                    tls: Some(slip_core::CaddyTlsConfig {
+                    tls: Some(slip_config::CaddyTlsConfig {
                         email: String::from("x@x"),
                         dns_provider: String::from("cloudflare"),
                         dns_provider_config: None,
@@ -2486,14 +2504,14 @@ mod tests {
                     }),
                     acme_email: None,
                     acme_ca: None,
-                    reconcile: slip_core::ReconcileConfig::default(),
+                    reconcile: slip_config::ReconcileConfig::default(),
                 },
-                auth: slip_core::AuthConfig {
+                auth: slip_config::AuthConfig {
                     secret: String::from("x"),
                 },
-                registries: slip_core::RegistriesConfig::default(),
-                storage: slip_core::StorageConfig::default(),
-                runtime: slip_core::RuntimeConfig::default(),
+                registries: slip_config::RegistriesConfig::default(),
+                storage: slip_config::StorageConfig::default(),
+                runtime: slip_config::RuntimeConfig::default(),
                 preview: None,
                 deploy: None,
             }),
@@ -2511,12 +2529,12 @@ mod tests {
             ok_out("http.handlers.reverse_proxy\ndns.providers.cloudflare\n"),
         );
         let cfg = DoctorConfig {
-            slip_toml: Some(slip_core::SlipConfig {
+            slip_toml: Some(slip_config::SlipConfig {
                 providers: Default::default(),
-                server: slip_core::ServerConfig::default(),
-                caddy: slip_core::CaddyConfig {
+                server: slip_config::ServerConfig::default(),
+                caddy: slip_config::CaddyConfig {
                     admin_api: String::from("http://localhost:2019"),
-                    tls: Some(slip_core::CaddyTlsConfig {
+                    tls: Some(slip_config::CaddyTlsConfig {
                         email: String::from("x@x"),
                         dns_provider: String::from("cloudflare"),
                         dns_provider_config: None,
@@ -2525,14 +2543,14 @@ mod tests {
                     }),
                     acme_email: None,
                     acme_ca: None,
-                    reconcile: slip_core::ReconcileConfig::default(),
+                    reconcile: slip_config::ReconcileConfig::default(),
                 },
-                auth: slip_core::AuthConfig {
+                auth: slip_config::AuthConfig {
                     secret: String::from("x"),
                 },
-                registries: slip_core::RegistriesConfig::default(),
-                storage: slip_core::StorageConfig::default(),
-                runtime: slip_core::RuntimeConfig::default(),
+                registries: slip_config::RegistriesConfig::default(),
+                storage: slip_config::StorageConfig::default(),
+                runtime: slip_config::RuntimeConfig::default(),
                 preview: None,
                 deploy: None,
             }),
@@ -3146,38 +3164,38 @@ mod tests {
     // ── Test helpers ────────────────────────────────────────────────────────
 
     /// Build a minimal `SlipConfig` with a deploy domain (for DNS tests).
-    fn make_minimal_config_with_deploy_domain(domain: &str) -> slip_core::SlipConfig {
+    fn make_minimal_config_with_deploy_domain(domain: &str) -> slip_config::SlipConfig {
         make_minimal_config_with_deploy_domain_and_tls(domain, "internal")
     }
 
     fn make_minimal_config_with_deploy_domain_and_tls(
         domain: &str,
         tls: &str,
-    ) -> slip_core::SlipConfig {
-        slip_core::SlipConfig {
+    ) -> slip_config::SlipConfig {
+        slip_config::SlipConfig {
             providers: Default::default(),
-            server: slip_core::ServerConfig::default(),
-            caddy: slip_core::CaddyConfig {
+            server: slip_config::ServerConfig::default(),
+            caddy: slip_config::CaddyConfig {
                 admin_api: String::from("http://localhost:2019"),
                 tls: None,
                 acme_email: None,
                 acme_ca: None,
-                reconcile: slip_core::ReconcileConfig::default(),
+                reconcile: slip_config::ReconcileConfig::default(),
             },
-            auth: slip_core::AuthConfig {
+            auth: slip_config::AuthConfig {
                 secret: String::from("test"),
             },
-            registries: slip_core::RegistriesConfig::default(),
-            storage: slip_core::StorageConfig::default(),
-            runtime: slip_core::RuntimeConfig::default(),
+            registries: slip_config::RegistriesConfig::default(),
+            storage: slip_config::StorageConfig::default(),
+            runtime: slip_config::RuntimeConfig::default(),
             preview: None,
-            deploy: Some(slip_core::ServerDeployConfig {
+            deploy: Some(slip_config::ServerDeployConfig {
                 timeout: std::time::Duration::from_secs(60),
                 preview_timeout: std::time::Duration::from_secs(60),
                 domain: Some(domain.to_string()),
                 tls: tls
                     .parse()
-                    .unwrap_or(slip_core::config::TlsStrategy::Internal),
+                    .unwrap_or(slip_config::config::TlsStrategy::Internal),
             }),
         }
     }
