@@ -1443,6 +1443,11 @@ async fn handle_delete_app(
     Path(name): Path<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
     let _app_guard = lock_app(&state, &name)?;
+    if state.config.providers.onepassword.apps.contains_key(&name) {
+        return Err(AppError::Conflict(
+            "remove the daemon 1Password binding and restart slipd before deleting this app".into(),
+        ));
+    }
     // Remove from apps map (capture configured route count before removal).
     let configured_route_count = {
         let mut apps = state.apps.write().await;
@@ -1678,6 +1683,11 @@ async fn handle_set_secrets(
         }
     }
 
+    if state.config.providers.onepassword.apps.contains_key(&name) {
+        return Err(AppError::Conflict(
+            "this app reads secrets from 1Password; update the Environment instead".into(),
+        ));
+    }
     // Validate all key names before writing any
     let app = state
         .apps
@@ -2086,6 +2096,19 @@ async fn handle_deploy(
         return Err(AppError::Unauthorized("invalid signature".to_string()));
     }
 
+    if request.preview.is_some()
+        && state
+            .config
+            .providers
+            .onepassword
+            .apps
+            .contains_key(&request.app)
+    {
+        return Err(AppError::BadRequest(
+            "previews cannot use a production 1Password binding; register a separate preview app"
+                .into(),
+        ));
+    }
     if !app_cfg.needs.is_empty() {
         if request.preview.is_some() {
             return Err(AppError::BadRequest("preview service bindings are not yet implemented — deploy a separately registered app with its own needs instead".into()));
@@ -3914,6 +3937,7 @@ mod tests {
     /// Build a minimal `SlipConfig` for tests.
     fn test_slip_config() -> SlipConfig {
         SlipConfig {
+            providers: Default::default(),
             server: ServerConfig::default(),
             caddy: CaddyConfig::default(),
             auth: AuthConfig {
@@ -5966,6 +5990,32 @@ mod tests {
             .unwrap();
         let payload: crate::api::SecretsListResponse = serde_json::from_slice(&bytes).unwrap();
         assert!(payload.secrets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_binding_blocks_local_sync_and_app_name_reuse() {
+        let mut config = test_slip_config();
+        config.providers.onepassword.apps.insert(
+            APP_NAME.into(),
+            crate::config::EnvironmentBinding {
+                environment: "abcdefghijklmnopqrstuvwxyz".into(),
+                keys: vec![],
+            },
+        );
+        let state = create_test_state_with_config(config);
+        let request = SetSecretsRequest {
+            secrets: HashMap::from([("KEY".into(), "test".into())]),
+        };
+        assert!(matches!(
+            handle_set_secrets(State(state.clone()), Path(APP_NAME.into()), Json(request)).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(state.secrets_store.get(APP_NAME, "KEY").unwrap().is_none());
+        assert!(matches!(
+            super::handle_delete_app(State(state.clone()), Path(APP_NAME.into())).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(state.apps.read().await.contains_key(APP_NAME));
     }
 
     #[tokio::test]

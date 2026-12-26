@@ -32,6 +32,10 @@ struct Args {
     #[arg(long)]
     check: bool,
 
+    /// Test the selected app's 1Password access without deploying or saving values.
+    #[arg(long, requires = "check", value_name = "APP")]
+    check_provider: Option<String>,
+
     /// Path to a systemd-style EnvironmentFile (`KEY=value`) to pre-populate
     /// the process env before resolving config `${VAR}` placeholders in
     /// `--check` mode. Use with `--check` so unresolved env vars clear.
@@ -106,6 +110,16 @@ async fn main() -> anyhow::Result<()> {
         // without --env-file should warn, not error (FR §3.10).
         match load_config_check(config_path) {
             Ok((cfg, apps, warnings)) => {
+                if let Some(name) = &args.check_provider {
+                    let binding = cfg
+                        .providers
+                        .onepassword
+                        .apps
+                        .get(name)
+                        .ok_or_else(|| anyhow::anyhow!("no 1Password binding for {name}"))?;
+                    let count = binding.check_access().await.map_err(anyhow::Error::msg)?;
+                    println!("1Password access verified for {name}: {count} keys");
+                }
                 for w in &warnings {
                     eprintln!("⚠ {w} (set via EnvironmentFile or systemd unit)");
                 }
@@ -557,6 +571,14 @@ mod tests {
     use slip_core::AppStatus;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn provider_probe_cannot_start_the_daemon() {
+        assert!(Args::try_parse_from(["slipd", "--check-provider", "web"]).is_err());
+        let args = Args::try_parse_from(["slipd", "--check", "--check-provider", "web"]).unwrap();
+        assert!(args.check);
+        assert_eq!(args.check_provider.as_deref(), Some("web"));
+    }
 
     #[tokio::test]
     async fn recover_stopped_requires_explicit_flag_and_rechecks_worker() {

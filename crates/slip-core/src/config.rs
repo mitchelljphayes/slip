@@ -365,6 +365,8 @@ impl Default for ServerDeployConfig {
 /// Top-level daemon configuration (`slip.toml`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SlipConfig {
+    #[serde(default)]
+    pub providers: Providers,
     pub server: ServerConfig,
     #[serde(default)]
     pub caddy: CaddyConfig,
@@ -380,6 +382,74 @@ pub struct SlipConfig {
     /// Optional server-level deploy configuration.
     #[serde(default)]
     pub deploy: Option<ServerDeployConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Providers {
+    #[serde(default, rename = "1password")]
+    pub onepassword: OnePassword,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnePassword {
+    pub apps: BTreeMap<String, EnvironmentBinding>,
+}
+
+/// Only the daemon config can grant an app access to an Environment.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentBinding {
+    pub environment: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "required_keys"
+    )]
+    pub keys: Vec<String>,
+}
+
+fn required_keys<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let keys = Vec::<String>::deserialize(d)?;
+    if keys.is_empty() {
+        return Err(serde::de::Error::custom(
+            "omit keys to load the entire Environment",
+        ));
+    }
+    Ok(keys)
+}
+
+impl EnvironmentBinding {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.environment.len() != 26
+            || !self
+                .environment
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || (b'2'..=b'7').contains(&c))
+        {
+            return Err(ConfigError::Internal(
+                "use the 26-character 1Password Environment ID, not its name".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for key in &self.keys {
+            if !seen.insert(key) || !crate::onepassword::valid_key(key) {
+                return Err(ConfigError::Internal(
+                    "invalid, duplicate or reserved 1Password key".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check access without returning secret contents or changing app state.
+    pub async fn check_access(&self) -> Result<usize, String> {
+        self.validate().map_err(|e| e.to_string())?;
+        crate::onepassword::read(&self.environment, &self.keys)
+            .await
+            .map(|map| map.len())
+    }
 }
 
 /// Container runtime backend settings.
@@ -1926,6 +1996,14 @@ pub fn load_config_with_mode(
         }
     }
 
+    for (name, binding) in &slip_cfg.providers.onepassword.apps {
+        if !apps.contains_key(name) {
+            return Err(ConfigError::Internal(format!(
+                "1Password binding requires a registered app: {name}"
+            )));
+        }
+        binding.validate()?;
+    }
     Ok((slip_cfg, apps, warnings))
 }
 
@@ -2775,6 +2853,56 @@ path = "/tmp/slip-test"
         std::fs::create_dir(dir.path().join("apps")).unwrap();
 
         dir
+    }
+
+    #[test]
+    fn provider_requires_a_registered_app_and_unambiguous_selection() {
+        let dir = setup_config_dir();
+        let path = dir.path().join("slip.toml");
+        let base = std::fs::read_to_string(&path).unwrap();
+        let config = format!(
+            "{base}\n[providers.1password.apps.web]\nenvironment = \"abcdefghijklmnopqrstuvwxyz\"\n"
+        );
+        std::fs::write(&path, &config).unwrap();
+        assert!(load_config(dir.path()).is_err());
+        write_file(
+            dir.path(),
+            "apps/web.toml",
+            r#"
+[app]
+name = "web"
+image = "example/web"
+[routing]
+domain = "web.example.com"
+port = 3000
+[health]
+[deploy]
+"#,
+        );
+        for suffix in ["", "keys = ['DB_URL']"] {
+            std::fs::write(&path, format!("{config}{suffix}")).unwrap();
+            let (cfg, _) = load_config(dir.path()).unwrap();
+            assert_eq!(
+                cfg.providers.onepassword.apps["web"].keys.len(),
+                usize::from(!suffix.is_empty())
+            );
+        }
+        for suffix in [
+            "keys = []",
+            "keys = ['TOKEN','TOKEN']",
+            "keys = ['__admin']",
+            "keys = ['OP_SERVICE_ACCOUNT_TOKEN']",
+            "key = ['TOKEN']",
+        ] {
+            std::fs::write(&path, format!("{config}{suffix}")).unwrap();
+            assert!(load_config_check(dir.path()).is_err(), "{suffix}");
+        }
+        std::fs::write(
+            &path,
+            config.replace("abcdefghijklmnopqrstuvwxyz", "web-prod"),
+        )
+        .unwrap();
+        assert!(load_config(dir.path()).is_err());
     }
 
     #[test]

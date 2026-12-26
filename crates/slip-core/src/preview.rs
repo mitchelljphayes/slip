@@ -571,6 +571,17 @@ pub(crate) async fn execute_preview_deploy_inner(
     ctx: PreviewDeployContext,
 ) -> Result<(), DeployError> {
     let app_name = &ctx.app_name;
+    if shared
+        .config
+        .providers
+        .onepassword
+        .apps
+        .contains_key(app_name)
+    {
+        return Err(DeployError::Message(
+            "[preview_provider_disabled] previews cannot use production 1Password bindings".into(),
+        ));
+    }
     let preview_id = &ctx.preview_id;
     let state_key = format!("{app_name}:{preview_id}");
     // The "virtual" app name used for container naming and Caddy route IDs.
@@ -1938,6 +1949,7 @@ mod tests {
 
     fn test_slip_config(storage_path: std::path::PathBuf) -> SlipConfig {
         SlipConfig {
+            providers: Default::default(),
             server: ServerConfig::default(),
             caddy: CaddyConfig::default(),
             auth: AuthConfig {
@@ -2940,6 +2952,31 @@ max = {max}
 "#
         )
         .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn preview_never_receives_a_production_provider_binding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let states = Arc::new(DashMap::new());
+        let mut shared = make_shared(&tmp, test_app_config(), states.clone());
+        shared.config.providers.onepassword.apps.insert(
+            "testapp".into(),
+            crate::config::EnvironmentBinding {
+                environment: "abcdefghijklmnopqrstuvwxyz".into(),
+                keys: vec![],
+            },
+        );
+        let err = execute_preview_deploy_inner(
+            shared,
+            &MockDocker::with_repo_config(make_preview_repo_config_with_max_toml(1)),
+            &MockCaddy::success(),
+            &MockHealth::passing(),
+            test_preview_ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("[preview_provider_disabled]"));
+        assert!(states.is_empty());
     }
 
     #[tokio::test]

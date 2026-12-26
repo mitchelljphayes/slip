@@ -12,6 +12,7 @@ pub mod health;
 pub mod manifest;
 pub mod merge;
 pub mod needs;
+mod onepassword;
 pub mod podman;
 pub mod preview;
 pub mod reconcile;
