@@ -4,6 +4,29 @@
 //! (`slip_config::SlipConfig` / `slip_config::AppConfig`) and asserts key fields.
 
 use std::fs;
+use std::time::Duration;
+
+fn assert_http_health(
+    health: &slip_config::HealthConfig,
+    path: &str,
+    interval: u64,
+    timeout: u64,
+    start: u64,
+) {
+    assert_eq!(health.path.as_deref(), Some(path));
+    assert_eq!(health.interval, Duration::from_secs(interval));
+    assert_eq!(health.timeout, Duration::from_secs(timeout));
+    assert_eq!(health.retries, 5);
+    assert_eq!(health.start_period, Duration::from_secs(start));
+    assert!(health.expect_status.is_none());
+}
+
+#[test]
+fn smoke_fixture_probes_nginx_root() {
+    let app: slip_config::AppConfig =
+        toml::from_str(include_str!("../../../tests/fixtures/smoke-test.toml")).unwrap();
+    assert_http_health(&app.health, "/", 1, 3, 2);
+}
 
 /// Parse the full daemon config fixture.
 #[test]
@@ -29,6 +52,7 @@ fn app_container_fixture_parses() {
         toml::from_str(&raw).expect("app-container.toml should parse as AppConfig");
 
     assert_eq!(app.app.name, "my-app");
+    assert_http_health(&app.health, "/health", 2, 5, 10);
     assert_eq!(app.app.image, "ghcr.io/youruser/my-app");
     assert_eq!(app.deploy.strategy, "blue-green");
     assert_eq!(app.routing.domain.as_deref(), Some("myapp.yourdomain.com"));
@@ -45,6 +69,8 @@ fn app_worker_fixture_parses() {
         toml::from_str(&raw).expect("app-worker.toml should parse as AppConfig");
 
     assert_eq!(app.app.name, "pipeline");
+    assert_eq!(app.health.path, None);
+    assert_eq!(app.routing.port, None);
     assert_eq!(app.deploy.strategy, "recreate");
     assert_eq!(app.volumes.len(), 1);
     assert_eq!(
@@ -64,6 +90,7 @@ fn app_pod_fixture_parses() {
         toml::from_str(&raw).expect("app-pod.toml should parse as AppConfig");
 
     assert_eq!(app.app.name, "analytics");
+    assert_http_health(&app.health, "/health", 2, 5, 10);
     assert_eq!(app.deploy.strategy, "recreate");
     // Two routes (the `container` field is repo-config-only and silently ignored
     // by serde when parsing as AppConfig).

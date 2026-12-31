@@ -259,7 +259,7 @@ impl DockerClient {
         path: &str,
     ) -> Result<Option<Vec<u8>>, DockerError> {
         let image_ref = app_image_ref(image, tag);
-        let suffix = &ulid::Ulid::new().to_string()[..8];
+        let suffix = container_suffix();
         let container_name = format!("slip-extract-{suffix}");
 
         debug!(
@@ -471,14 +471,12 @@ pub(crate) fn build_app_container_config(
     validate_resource_config(opts.resources)?;
     validate_security_config(opts.security)?;
 
-    // Container name: slip-{app_name}-{tag_prefix}-{random_suffix}
-    // Random suffix prevents name collision on re-deploy of same tag
     let tag_prefix = if opts.tag.len() >= 12 {
         &opts.tag[..12]
     } else {
         opts.tag
     };
-    let suffix = &ulid::Ulid::new().to_string()[..8];
+    let suffix = container_suffix();
     let container_name = format!("slip-{}-{tag_prefix}-{suffix}", opts.app_name);
 
     // Port bindings: container_port/tcp → 127.0.0.1 with ephemeral host port.
@@ -1547,7 +1545,7 @@ pub(crate) async fn run_oneshot_bollard(
             }
         })
         .collect();
-    let suffix = &ulid::Ulid::new().to_string()[..8];
+    let suffix = container_suffix();
     let container_name = format!(
         "slip-hook-{}-{}-{}-{}",
         spec.app_name, spec.hook_name, safe_tag, suffix
@@ -1823,6 +1821,11 @@ async fn inspect_owned_app(
         ));
     }
     Ok(Some(info))
+}
+
+pub(crate) fn container_suffix() -> String {
+    // The first ten ULID characters encode time, not randomness.
+    ulid::Ulid::new().to_string()[18..].to_owned()
 }
 
 pub(crate) async fn running_image_id_bollard(
@@ -2246,7 +2249,11 @@ mod tests {
             ..make_opts(true)
         };
         for is_docker in [true, false] {
-            let (_, cfg) = build_app_container_config(&pinned, is_docker).unwrap();
+            let (replacement, cfg) = build_app_container_config(&pinned, is_docker).unwrap();
+            assert_ne!(
+                replacement, name,
+                "same-tag redeploy must coexist with the original"
+            );
             assert_eq!(cfg.image.as_deref(), Some(image.as_str()));
             assert_eq!(cfg.labels.unwrap()["slip.tag"], "v1");
         }

@@ -443,6 +443,8 @@ jobs:
           fi
           echo "Contract tests passed: $PASSED"
           exit "$EXIT_CODE"
+      - name: Health and immutable redeploy (rootful Podman)
+        run: sudo env -i PATH="$PATH" HOME="$HOME" bash scripts/health-contract.sh podman
       - name: Run Podman app container hardening test
         run: |
           set -o pipefail
@@ -478,6 +480,8 @@ jobs:
       - name: Install the pinned toolchain
         run: cargo --version && rustc --version
       - uses: Swatinem/rust-cache@v2
+      - name: Health and immutable redeploy (Docker)
+        run: bash scripts/health-contract.sh docker
       - name: Run Docker app container hardening test
         run: |
           set -o pipefail

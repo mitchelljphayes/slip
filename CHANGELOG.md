@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-31
+
+### Fixed
+
+- Rapid redeployments of the same tag could reuse a container name while
+  the previous release was still serving. Runtime names now use random
+  suffixes for app containers, image extraction and hooks.
+
+### Tests
+
+- Check health settings in the container, pod, worker and smoke fixtures.
+- Exercise immutable redeployments on Docker and Podman. Check that failed
+  HTTP probes and early container exits leave the serving release intact.
+
 ## [0.4.0] - 2026-12-26
 
 ### Secrets and development

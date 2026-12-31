@@ -32,6 +32,7 @@ struct MockDocker {
     /// If true, `container_is_running` returns a future that never completes
     /// (for timeout tests after container start).
     hung_container_check: bool,
+    exited_after_start: bool,
     /// Container ID + port returned by `create_and_start`.
     container_id: String,
     container_port: u16,
@@ -91,6 +92,7 @@ impl MockDocker {
             pull_ok: true,
             hung: false,
             hung_container_check: false,
+            exited_after_start: false,
             container_id: "mock-container-id".to_string(),
             container_port: 54321,
             stop_count: Arc::new(AtomicU32::new(0)),
@@ -406,8 +408,7 @@ impl RuntimeBackend for MockDocker {
                 Ok(true)
             });
         }
-        // Mock containers are always running unless explicitly set otherwise
-        Box::pin(async { Ok(true) })
+        Box::pin(async { Ok(!self.exited_after_start) })
     }
 
     fn container_exists<'a>(
@@ -3279,29 +3280,62 @@ async fn failed_state_save_keeps_previous_workload_and_live_candidate() {
     }
 }
 
-/// Build an `DeploymentEngine` with a mock runtime for timeout tests.
-/// Uses a 1-second server-level deploy timeout so the test completes quickly
-/// under `start_paused = true`.
-fn make_timeout_test_state(docker: MockDocker, timeout_secs: u64) -> Arc<crate::DeploymentEngine> {
+#[tokio::test]
+async fn candidate_exiting_after_probe_never_replaces_serving_release() {
+    let serving = serving_app(false);
+    let h = HookHarness::new(test_app_config(), Some(serving.clone()));
+    let runtime = MockDocker {
+        exited_after_start: true,
+        ..MockDocker::new()
+    };
+    let proxy = MockCaddy::success();
+    let mut ctx = test_deploy_ctx();
+    execute_deploy_inner(
+        make_shared(&h.config, &h.apps, &h.app_states, &h.deploys),
+        &runtime,
+        &proxy,
+        &MockHealth::passing(),
+        &mut ctx,
+    )
+    .await;
+    assert_eq!(ctx.status, DeployStatus::Failed);
+    assert!(ctx.error.unwrap().starts_with("[container_exited]"));
+    assert_eq!(
+        runtime.removed.lock().unwrap().as_slice(),
+        std::slice::from_ref(&runtime.container_id)
+    );
+    assert!(proxy.recorded_routes().is_empty());
+    assert!(proxy.removed_ranges().is_empty());
+    let states = h.app_states.read().await;
+    let current = &states["testapp"];
+    assert_eq!(current.status, AppStatus::Running);
+    assert_eq!(current.current_container_id, serving.current_container_id);
+    assert_eq!(current.current_routes, serving.current_routes);
+    assert_eq!(current.deploy_id, serving.deploy_id);
+}
+
+fn make_test_engine(
+    runtime: Arc<dyn RuntimeBackend>,
+    timeout_secs: u64,
+) -> (tempfile::TempDir, Arc<crate::DeploymentEngine>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = tmp.path().to_path_buf();
     let mut apps = HashMap::new();
     apps.insert("testapp".to_string(), test_app_config());
 
-    let secrets_tmp = tempfile::tempdir().expect("tempdir for secrets");
-    let secrets_path = secrets_tmp.path().to_path_buf();
-    Box::leak(Box::new(secrets_tmp));
-
-    let mut config = test_slip_config(tempfile::tempdir().unwrap().path().to_path_buf());
+    let secrets_path = storage.join("secrets");
+    let mut config = test_slip_config(storage);
     config.deploy = Some(slip_config::config::ServerDeployConfig {
         timeout: Duration::from_secs(timeout_secs),
         preview_timeout: Duration::from_secs(timeout_secs),
         ..Default::default()
     });
 
-    Arc::new(crate::DeploymentEngine {
+    let engine = Arc::new(crate::DeploymentEngine {
         config,
         apps: Arc::new(RwLock::new(apps)),
         deploy_locks: DashMap::new(),
-        runtime: Arc::new(docker),
+        runtime,
         caddy: slip_proxy::caddy::CaddyClient::new("http://127.0.0.1:19999".to_string()),
         health: crate::health::HealthChecker::new(),
         app_states: RwLock::new(HashMap::new()),
@@ -3311,12 +3345,116 @@ fn make_timeout_test_state(docker: MockDocker, timeout_secs: u64) -> Arc<crate::
         preview_locks: DashMap::new(),
         secrets_store: slip_secrets::secrets::SecretsStore::new(secrets_path).unwrap(),
         services: None,
-    })
+    });
+    (tmp, engine)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "run scripts/health-contract.sh with docker or podman"]
+async fn live_health_and_immutable_redeploy() {
+    let runtime: Arc<dyn RuntimeBackend> =
+        match std::env::var("SLIP_TEST_RUNTIME").unwrap().as_str() {
+            "docker" => Arc::new(slip_runtime::DockerClient::new().unwrap()),
+            "podman" => Arc::new(slip_runtime::PodmanBackend::new().unwrap()),
+            _ => panic!("expected docker or podman"),
+        };
+    let name = std::env::var("SLIP_TEST_APP").unwrap();
+    let image = std::env::var("SLIP_TEST_IMAGE_ID").unwrap();
+    assert!(slip_runtime::runtime::is_image_id(&image));
+    runtime.ensure_network(&name).await.unwrap();
+    let (_tmp, engine) = make_test_engine(runtime.clone(), 60);
+    let _guard = engine.try_lock_app(&name).unwrap();
+    let mut app = test_app_config();
+    app.app.name = name.clone();
+    app.app.image = format!("localhost/{name}");
+    app.network.name = name.clone();
+    app.health.timeout = Duration::from_secs(2);
+    app.health.interval = Duration::from_millis(250);
+    app.health.retries = 5;
+    let proxy = MockCaddy::success();
+    let mut serving = None;
+    for (path, failure) in [
+        ("/health", None),
+        ("/unhealthy", Some("[health_unexpected_status]")),
+        ("/disconnect", Some("[health_check_failed]")),
+        ("/health", None),
+    ] {
+        app.health.path = Some(path.into());
+        engine.apps.write().await.insert(name.clone(), app.clone());
+        let id = ulid::Ulid::new().to_string();
+        let mut ctx = if serving.is_none() {
+            DeployContext::new(
+                id,
+                name.clone(),
+                image.clone(),
+                "unpublished".into(),
+                TriggerSource::Cli,
+            )
+        } else {
+            engine.prepare_redeploy(name.clone(), id).await.unwrap()
+        };
+        assert_eq!(ctx.image, image);
+        assert_eq!(ctx.tag, "unpublished");
+        execute_deploy_inner(
+            make_shared(
+                &engine.config,
+                &engine.apps,
+                &engine.app_states,
+                &engine.deploys,
+            ),
+            runtime.as_ref(),
+            &proxy,
+            &engine.health,
+            &mut ctx,
+        )
+        .await;
+        let current = engine.app_states.read().await[&name].clone();
+        assert_eq!(current.status, AppStatus::Running, "{:?}", ctx.error);
+        let candidate = ctx.new_container_id.as_ref().expect("candidate started");
+        if let Some(reason) = failure {
+            assert_eq!(ctx.status, DeployStatus::Failed);
+            assert!(
+                ctx.error.as_deref().is_some_and(|e| e.starts_with(reason)),
+                "{:?}",
+                ctx.error
+            );
+            assert!(!runtime.container_exists(candidate).await.unwrap());
+            assert_eq!(current.current_container_id, serving);
+            assert_eq!(proxy.recorded_routes().len(), 1);
+            assert!(proxy.removed_ranges().is_empty());
+        } else {
+            assert_eq!(ctx.status, DeployStatus::Completed, "{:?}", ctx.error);
+            assert_eq!(current.current_container_id.as_ref(), Some(candidate));
+            if let Some(old) = serving.replace(candidate.clone()) {
+                assert_ne!(&old, candidate);
+                assert!(!runtime.container_exists(&old).await.unwrap());
+            }
+        }
+        let port = current.current_port.unwrap();
+        assert_eq!(proxy.recorded_routes().last().unwrap().1[0].port, port);
+        let response = engine
+            .health
+            .client()
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        assert_eq!(
+            runtime
+                .running_image_id(serving.as_ref().unwrap(), &name, "unpublished")
+                .await
+                .unwrap(),
+            image
+        );
+    }
 }
 
 #[tokio::test]
 async fn engine_prepares_rotation_without_an_http_server() {
-    let engine = make_timeout_test_state(MockDocker::new(), 10);
+    let (_tmp, engine) = make_test_engine(Arc::new(MockDocker::new()), 10);
     let _guard = engine.try_lock_app("testapp").unwrap();
     assert!(engine.try_lock_app("testapp").is_err());
     engine
@@ -3352,7 +3490,7 @@ async fn engine_prepares_rotation_without_an_http_server() {
 #[tokio::test(start_paused = true)]
 async fn test_deploy_timeout_fires_and_records_failure() {
     let docker = MockDocker::hung_pull();
-    let state = make_timeout_test_state(docker, 1);
+    let (_tmp, state) = make_test_engine(Arc::new(docker), 1);
 
     // Acquire the deploy lock (simulates what the API handler does).
     let lock = state
@@ -3408,7 +3546,7 @@ async fn test_deploy_timeout_fires_and_records_failure() {
 #[tokio::test(start_paused = true)]
 async fn test_deploy_timeout_releases_lock() {
     let docker = MockDocker::hung_pull();
-    let state = make_timeout_test_state(docker, 1);
+    let (_tmp, state) = make_test_engine(Arc::new(docker), 1);
 
     let lock = state
         .deploy_locks
@@ -3504,7 +3642,7 @@ async fn test_deploy_timeout_cleans_up_orphaned_container() {
     };
     let stop_count = docker.stop_count();
     let call_log = docker.call_log();
-    let state = make_timeout_test_state(docker, 1);
+    let (_tmp, state) = make_test_engine(Arc::new(docker), 1);
 
     // Acquire the deploy lock (simulates what the API handler does).
     let lock = state
@@ -3592,7 +3730,7 @@ async fn test_deploy_timeout_does_not_stop_old_container() {
     };
     let stop_count = docker.stop_count();
     let call_log = docker.call_log();
-    let state = make_timeout_test_state(docker, 1);
+    let (_tmp, state) = make_test_engine(Arc::new(docker), 1);
 
     // Pre-populate app state with an existing old container.
     {

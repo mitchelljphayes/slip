@@ -2171,7 +2171,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slip-api"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "axum",
  "bollard",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "slip-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2237,7 +2237,7 @@ dependencies = [
 
 [[package]]
 name = "slip-client"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "slip-config"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "regex",
  "serde",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "slip-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "serde",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "slip-deploy"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "axum",
  "backon",
@@ -2303,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "slip-doctor"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "reqwest",
@@ -2313,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "slip-protocol"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "hex",
@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "slip-proxy"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "axum",
  "chrono",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "slip-runtime"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "axum",
  "bollard",
@@ -2371,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "slip-secrets"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "slip-services"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "dashmap",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "slip-storage"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "slipd"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "axum",
