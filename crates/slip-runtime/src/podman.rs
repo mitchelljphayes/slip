@@ -752,7 +752,7 @@ impl RuntimeBackend for PodmanBackend {
     {
         Box::pin(async move {
             let image_ref = crate::runtime::app_image_ref(image, tag);
-            let suffix = &ulid::Ulid::new().to_string()[..8];
+            let suffix = crate::docker::container_suffix();
             let container_name = format!("slip-extract-{suffix}");
 
             debug!(
