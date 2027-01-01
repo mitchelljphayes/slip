@@ -184,25 +184,36 @@ slip deploy myapp sha-abc123f \
 For an existing container or worker, install the 1Password CLI at `/usr/bin/op`
 on the daemon host. Use a version with `op environment secret list --reveal`
 (tested with CLI 2.44.0). Create a [service account](https://www.1password.dev/service-accounts/get-started)
-with read access only to the production Environments it needs.
+per app with read access only to that app's production Environment.
 
 Store the token outside the app directories in a root-owned file with mode
 `0600`. Add this systemd override with `sudo systemctl edit slipd`:
 
 ```ini
 [Service]
-LoadCredential=op-service-account-token:/etc/credstore/slip-op-token
+LoadCredential=op-web:/etc/credstore/slip-op-web
 ```
 
 In `/etc/slip/slip.toml`, bind the registered app `web` to its 26-character
 Environment ID. Only the daemon config grants access. An image, repo config
-or deploy request cannot select a different Environment.
+or deploy request cannot select a different Environment or credential.
 
 ```toml
 [providers.1password.apps.web]
 environment = "abcdefghijklmnopqrstuvwxyz"
+credential = "op-web"
 keys = ["DATABASE_URL", "SESSION_SECRET"]
 ```
+
+`credential` is the systemd credential ID to the left of `:`, never a token
+or path. Use `op-` followed by ASCII letters, digits, dots, underscores or
+hyphens (255 bytes maximum including the prefix). Add a `LoadCredential=`
+line for each token. For previews, use a separate preview Environment and
+credential under `[providers.1password.previews.web]`.
+
+Omitting `credential` retains the shared `op-service-account-token` default.
+Checks and deployments never retry with the shared token if the selected
+credential fails. The daemon itself can read all credentials loaded into it.
 
 Replace the example ID. Without a project declaration, Slip passes the whole
 Environment if you omit `keys` and requires every listed key otherwise.
@@ -218,7 +229,7 @@ uses `/etc/slip/slipd.env` for configuration variables. Adjust or omit the
 
 ```sh
 sudo systemd-run --wait --pipe --collect \
-  -p LoadCredential=op-service-account-token:/etc/credstore/slip-op-token \
+  -p LoadCredential=op-web:/etc/credstore/slip-op-web \
   /usr/local/bin/slipd --check --env-file /etc/slip/slipd.env --check-provider web
 ```
 

@@ -406,6 +406,8 @@ pub struct OnePassword {
 pub struct EnvironmentBinding {
     pub environment: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
     #[serde(
         default,
@@ -427,6 +429,17 @@ fn required_keys<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, 
 
 impl EnvironmentBinding {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.credential.as_ref().is_some_and(|name| {
+            !name.starts_with("op-")
+                || !(4..=255).contains(&name.len())
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        }) {
+            return Err(ConfigError::Internal(
+                "use a systemd credential ID like op-web, not a path or token".into(),
+            ));
+        }
         if self.alias.as_ref().is_some_and(|name| {
             name.trim().is_empty() || name.trim() != name || name.chars().any(char::is_control)
         }) {
@@ -2870,7 +2883,7 @@ port = 3000
             );
         }
         let preview = format!(
-            "{config}alias = 'web-prod'\n[providers.1password.previews.web]\nalias = 'web-preview'\n"
+            "{config}credential = 'op-web'\nalias = 'web-prod'\n[providers.1password.previews.web]\ncredential = 'op-web-preview'\nalias = 'web-preview'\n"
         );
         std::fs::write(
             &path,
@@ -2884,7 +2897,24 @@ port = 3000
         )
         .unwrap();
         assert!(load_config_check(dir.path()).is_ok());
+        let (cfg, _) = load_config(dir.path()).unwrap();
+        assert_eq!(
+            cfg.providers.onepassword.apps["web"].credential.as_deref(),
+            Some("op-web")
+        );
+        assert_eq!(
+            cfg.providers.onepassword.previews["web"]
+                .credential
+                .as_deref(),
+            Some("op-web-preview")
+        );
         for suffix in [
+            "credential = ''",
+            "credential = 'op-'",
+            "credential = '/etc/token'",
+            "credential = 'op-web/../admin'",
+            "credential = 'op-web:other'",
+            "credential = 'other-secret'",
             "alias = ' '",
             "keys = []",
             "keys = ['TOKEN','TOKEN']",

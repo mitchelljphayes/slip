@@ -8,20 +8,18 @@ use std::{
 };
 
 use serde::Deserialize;
-use slip_config::secret_spec::valid_key;
+use slip_config::{EnvironmentBinding, secret_spec::valid_key};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
-const CREDENTIAL_ERROR: &str = "check the systemd op-service-account-token credential";
+const DEFAULT_CREDENTIAL: &str = "op-service-account-token";
+const CREDENTIAL_ERROR: &str = "check the systemd LoadCredential for this 1Password binding";
 const READ_ERROR: &str = "could not read 1Password secrets; check op and Environment access";
 const INVALID: &str = "invalid 1Password response; check Environment names and values";
 const MAX_OUTPUT: u64 = 1024 * 1024;
 
 /// Check access without returning secret contents or changing app state.
-pub async fn check_access(binding: &slip_config::EnvironmentBinding) -> Result<usize, String> {
-    binding.validate().map_err(|e| e.to_string())?;
-    read(&binding.environment, &binding.keys)
-        .await
-        .map(|map| map.len())
+pub async fn check_access(binding: &EnvironmentBinding) -> Result<usize, String> {
+    fetch(binding, Mode::Read).await.map(|(map, _)| map.len())
 }
 
 struct ConfigDir(PathBuf);
@@ -45,20 +43,10 @@ impl Drop for ConfigDir {
     }
 }
 
-pub(crate) async fn read(
-    environment: &str,
-    keys: &[String],
-) -> Result<BTreeMap<String, String>, String> {
-    fetch(environment, keys, Mode::Read)
-        .await
-        .map(|(values, _)| values)
-}
-
 pub(crate) async fn snapshot(
-    environment: &str,
-    keys: &[String],
+    binding: &EnvironmentBinding,
 ) -> Result<(BTreeMap<String, String>, Option<u64>), String> {
-    fetch(environment, keys, Mode::Snapshot).await
+    fetch(binding, Mode::Snapshot).await
 }
 
 enum Mode {
@@ -67,8 +55,7 @@ enum Mode {
 }
 
 async fn fetch(
-    environment: &str,
-    keys: &[String],
+    binding: &EnvironmentBinding,
     mode: Mode,
 ) -> Result<(BTreeMap<String, String>, Option<u64>), String> {
     let directory = std::env::var_os("CREDENTIALS_DIRECTORY").ok_or(CREDENTIAL_ERROR)?;
@@ -79,8 +66,7 @@ async fn fetch(
     read_from(
         Path::new("/usr/bin/op"),
         directory,
-        environment,
-        keys,
+        binding,
         mode,
         Duration::from_secs(30),
     )
@@ -90,13 +76,16 @@ async fn fetch(
 async fn read_from(
     op: &Path,
     directory: &Path,
-    environment: &str,
-    keys: &[String],
+    binding: &EnvironmentBinding,
     mode: Mode,
     deadline: Duration,
 ) -> Result<(BTreeMap<String, String>, Option<u64>), String> {
+    binding.validate().map_err(|e| e.to_string())?;
+    let environment = binding.environment.as_str();
+    let keys = &binding.keys;
+    let credential = binding.credential.as_deref().unwrap_or(DEFAULT_CREDENTIAL);
     timeout(deadline, async {
-        let file = tokio::fs::File::open(directory.join("op-service-account-token"))
+        let file = tokio::fs::File::open(directory.join(credential))
             .await
             .map_err(|_| CREDENTIAL_ERROR)?;
         let mut token = String::new();
@@ -288,8 +277,12 @@ mod tests {
         read_from(
             &op,
             dir.path(),
-            "6ijsqfxvdxlwjcpsx7yrzs3tka",
-            keys,
+            &EnvironmentBinding {
+                environment: "6ijsqfxvdxlwjcpsx7yrzs3tka".into(),
+                alias: None,
+                keys: keys.to_vec(),
+                credential: None,
+            },
             mode,
             deadline,
         )
@@ -297,6 +290,49 @@ mod tests {
     }
 
     const LIMIT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn explicit_credential_is_required_for_checks_and_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = dir.path().join("op");
+        let script = format!(
+            r#"#!/bin/sh
+            set -e
+            test "$OP_SERVICE_ACCOUNT_TOKEN" = private
+            if test "$2" = get; then
+                printf '{{"id":"%s","content_version":7}}' "$3"
+                exit 0
+            fi
+            {LIST}
+        "#
+        );
+        fs::write(&op, script).unwrap();
+        fs::set_permissions(&op, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.path().join(DEFAULT_CREDENTIAL), "shared").unwrap();
+        let binding = EnvironmentBinding {
+            environment: "6ijsqfxvdxlwjcpsx7yrzs3tka".into(),
+            alias: None,
+            keys: vec!["B".into()],
+            credential: Some("op-web".into()),
+        };
+        for mode in [Mode::Read, Mode::Snapshot] {
+            assert_eq!(
+                read_from(&op, dir.path(), &binding, mode, LIMIT)
+                    .await
+                    .unwrap_err(),
+                CREDENTIAL_ERROR
+            );
+        }
+        fs::write(dir.path().join("op-web"), "private").unwrap();
+        for (mode, expected) in [(Mode::Read, None), (Mode::Snapshot, Some(7))] {
+            let (values, version) = read_from(&op, dir.path(), &binding, mode, LIMIT)
+                .await
+                .unwrap();
+            assert_eq!(values["B"], "b");
+            assert_eq!(version, expected);
+        }
+    }
+
     const LIST: &str = r#"
         test "$#" = 6
         test "$*" = 'environment secret list 6ijsqfxvdxlwjcpsx7yrzs3tka --reveal --format=json'

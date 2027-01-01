@@ -2170,6 +2170,7 @@ async fn provider_binding_blocks_local_sync_and_app_name_reuse() {
     config.providers.onepassword.apps.insert(
         APP_NAME.into(),
         slip_config::config::EnvironmentBinding {
+            credential: None,
             alias: None,
             environment: "abcdefghijklmnopqrstuvwxyz".into(),
             keys: vec![],
