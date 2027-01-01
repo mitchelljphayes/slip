@@ -255,6 +255,7 @@ mod tests {
     fn authorizes_only_bound_environments_and_sources() {
         let spec = parse("provider='1password'\nenvironment='Production Main'\nrequired=['A']\noptional=['B']\nmapping={B='C'}\n[secrets.development]\nenvironment='dev'").unwrap();
         let mut binding = EnvironmentBinding {
+            credential: None,
             environment: "abcdefghijklmnopqrstuvwxyz".into(),
             alias: None,
             keys: vec![],

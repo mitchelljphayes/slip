@@ -1534,6 +1534,7 @@ async fn preview_never_receives_a_production_provider_binding() {
     shared.config.providers.onepassword.apps.insert(
         "testapp".into(),
         slip_config::config::EnvironmentBinding {
+            credential: None,
             alias: None,
             environment: "abcdefghijklmnopqrstuvwxyz".into(),
             keys: vec![],

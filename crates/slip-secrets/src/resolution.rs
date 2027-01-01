@@ -17,7 +17,7 @@ pub struct Snapshot {
 pub async fn read(
     binding: &EnvironmentBinding,
 ) -> Result<(BTreeMap<String, String>, Option<u64>), String> {
-    crate::onepassword::snapshot(&binding.environment, &binding.keys).await
+    crate::onepassword::snapshot(binding).await
 }
 
 pub async fn load(
@@ -146,6 +146,7 @@ mod tests {
     #[tokio::test]
     async fn compare_only_known_versions_of_the_same_environment() {
         let binding = EnvironmentBinding {
+            credential: None,
             alias: Some("web-prod".into()),
             environment: "a".repeat(26),
             keys: vec!["SOURCE".into(), "OPTIONAL".into()],
@@ -184,6 +185,7 @@ mod tests {
     #[tokio::test]
     async fn production_declaration_cannot_fetch_preview_secrets() {
         let binding = EnvironmentBinding {
+            credential: None,
             alias: Some("dev".into()),
             environment: "a".repeat(26),
             keys: vec![],

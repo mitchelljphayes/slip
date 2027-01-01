@@ -3884,6 +3884,7 @@ impl HookHarness {
         self.config.providers.onepassword.apps.insert(
             "testapp".into(),
             slip_config::config::EnvironmentBinding {
+                credential: None,
                 alias: None,
                 environment: "a".repeat(26),
                 keys: vec![],
@@ -3965,6 +3966,7 @@ async fn rejected_rotation_preserves_the_last_serving_revision_after_restart() {
     h.config.providers.onepassword.apps.insert(
         "testapp".into(),
         slip_config::config::EnvironmentBinding {
+            credential: None,
             environment,
             alias: None,
             keys: vec!["URL".into()],
